@@ -643,6 +643,7 @@ void RemoteAPIClient::handleSSEEvent(
                     }
                 }
                 if (!hits.empty()) {
+                    if (streamedAnything) *streamedAnything = true;
                     StreamEvent ev;
                     ev.type = StreamEvent::EVT_WEB_SEARCH_RESULT;
                     ev.toolInput = std::move(hits);
@@ -658,7 +659,9 @@ void RemoteAPIClient::handleSSEEvent(
                 if (!text.empty() && streamedAnything) *streamedAnything = true;
                 callback({StreamEvent::EVT_TEXT, text});
             } else if (deltaType == "thinking_delta") {
-                callback({StreamEvent::EVT_THINKING, delta.value("thinking", "")});
+                std::string thinking = delta.value("thinking", "");
+                if (!thinking.empty() && streamedAnything) *streamedAnything = true;
+                callback({StreamEvent::EVT_THINKING, thinking});
             } else if (deltaType == "input_json_delta") {
                 currentToolJson += delta.value("partial_json", "");
                 // Predictive execution: feed partial JSON to PredictiveEngine
