@@ -36,7 +36,9 @@ private:
     std::string apiKey_;
     std::string baseUrl_;
     std::string model_;
-    bool supportsTools_ = false;
+    // OpenAI-compatible APIs commonly expose function calling. Keep it enabled
+    // by default so tools are available to non-Anthropic models as well.
+    bool supportsTools_ = true;
 };
 
 } // namespace closecrab

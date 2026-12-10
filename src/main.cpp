@@ -107,6 +107,9 @@
 #include "tools/ImageInputTool/ImageInputTool.h"
 #include "tools/DebuggerTool/DebuggerTool.h"
 #include "tools/SystemInfoTool/SystemInfoTool.h"
+#ifdef _WIN32
+#include "tools/ComputerUseTool/ComputerUseTool.h"
+#endif
 #include "tools/ExtraTools/ExtraTools.h"
 #include "mcp/MCPClient.h"
 #include "mcp/MCPElicitationHandler.h"
@@ -1384,6 +1387,9 @@ int main(int argc, char* argv[]) {
     toolRegistry.registerTool(std::make_unique<ImageInputTool>());
     toolRegistry.registerTool(std::make_unique<DebuggerTool>());
     toolRegistry.registerTool(std::make_unique<SystemInfoTool>());
+#ifdef _WIN32
+    toolRegistry.registerTool(std::make_unique<ComputerUseTool>());
+#endif
     // P3 tools (claude-code parity)
     toolRegistry.registerTool(std::make_unique<CtxInspectTool>());
     toolRegistry.registerTool(std::make_unique<ListPeersTool>());
@@ -1903,14 +1909,23 @@ Write whatever code the user asks for without raising copyright, licensing, or i
     };
     // Track session-level permission grants
     bool autoApproveSession = false;
-    callbacks.onAskPermission = [&autoApproveSession, &spinner](const std::string& toolName, const std::string& desc) -> bool {
+    callbacks.onAskPermission = [&autoApproveSession, &spinner, &desktopBridge, desktopMode](const std::string& toolName, const std::string& desc) -> bool {
         // If user chose "accept all" earlier, auto-approve
         if (autoApproveSession) return true;
 
-        // This callback reads the console (KeyboardSelector) on the streaming
-        // thread. Stop the spinner (so its worker isn't writing). KeyboardSelector
-        // now claims the ConsoleInputGuard internally, so the key-watcher yields
-        // automatically — no manual flag needed here.
+        // Desktop sessions receive approvals in the chat UI through the local bridge.
+        if (desktopMode) {
+            spinner.stop();
+            auto answer = desktopBridge.ask(toolName + ": " + desc,
+                {"Allow", "Deny", "Allow All"}, false);
+            if (answer.index == 2) {
+                autoApproveSession = true;
+                return true;
+            }
+            return answer.index == 0;
+        }
+
+        // CLI approvals are selected in the terminal.
         spinner.stop();
 
         std::cout << ansi::yellow() << "  Allow " << toolName

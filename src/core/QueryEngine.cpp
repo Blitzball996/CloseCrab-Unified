@@ -122,7 +122,7 @@ std::string QueryEngine::buildSystemPrompt() const {
         bool coordMode = config_.appState && config_.appState->coordinatorMode;
         static const std::set<std::string> COORD_TOOLS = {"Agent", "TaskStop", "AskUserQuestion", "TodoWrite"};
         static const std::set<std::string> ALWAYS_LOAD = {
-            "Read", "Write", "Edit", "Glob", "Grep", "Bash"
+            "Read", "Write", "Edit", "Glob", "Grep", "Bash", "ComputerUse"
         };
 
         nlohmann::json toolArray = nlohmann::json::array();
@@ -282,11 +282,11 @@ ModelConfig QueryEngine::buildModelConfig() const {
             // 58 tools" rewrite regressed model behavior — flooding the model with
             // meta/niche tools (Workflow, Monitor, Reverse...) made it mis-select them
             // and stall. Restored verbatim. In normal sessions `discovered` stays empty,
-            // so the tools array is just the 10 ALWAYS_LOAD entries → already cache-stable.
+            // so the tools array is just the ALWAYS_LOAD entries → already cache-stable.
             static const std::set<std::string> ALWAYS_LOAD = {
                 "Read", "Write", "Edit", "Glob", "Grep", "Bash",
                 "AskUserQuestion", "Agent", "WebSearch",
-                "ToolSearch"  // ToolSearch itself must always be available
+                "ToolSearch", "ComputerUse" // ComputerUse provides GUI vision/control.
             };
 
             // Extract discovered tools from message history — JackProAi extractDiscoveredToolNames()

@@ -1,5 +1,7 @@
 #include "OpenAICompatClient.h"
 #include "APIError.h"
+#include <algorithm>
+#include <map>
 #include <curl/curl.h>
 #include <spdlog/spdlog.h>
 #include "../utils/ProxyConfig.h"
@@ -34,17 +36,22 @@ nlohmann::json OpenAICompatClient::buildRequestBody(
         msgs.push_back({{"role", "system"}, {"content", systemPrompt}});
     }
 
+    nlohmann::json deferredToolImages = nlohmann::json::array();
+    auto flushToolImages = [&]() {
+        if (!deferredToolImages.empty()) {
+            msgs.push_back({{"role", "user"}, {"content", std::move(deferredToolImages)}});
+            deferredToolImages = nlohmann::json::array();
+        }
+    };
+
     for (const auto& msg : messages) {
+        if (!msg.isToolUseResult) flushToolImages();
         nlohmann::json m;
         m["role"] = (msg.role == MessageRole::USER) ? "user" : "assistant";
 
-        // Simple text content
-        std::string text = msg.getText();
-        if (!text.empty()) {
-            m["content"] = text;
-        } else {
-            m["content"] = "";
-        }
+        const std::string text = msg.getText();
+        nlohmann::json visualContent = nlohmann::json::array();
+        if (!text.empty()) visualContent.push_back({{"type", "text"}, {"text", text}});
 
         // Tool calls (assistant)
         if (msg.role == MessageRole::ASSISTANT) {
@@ -68,17 +75,53 @@ nlohmann::json OpenAICompatClient::buildRequestBody(
         if (msg.isToolUseResult) {
             for (const auto& block : msg.content) {
                 if (block.type == ContentBlockType::TOOL_RESULT) {
-                    m["role"] = "tool";
-                    m["tool_call_id"] = block.toolUseId;
-                    m["content"] = block.toolResult.is_string()
-                        ? block.toolResult.get<std::string>()
-                        : block.toolResult.dump();
+                    nlohmann::json toolResult = {
+                        {"role", "tool"},
+                        {"tool_call_id", block.toolUseId},
+                        {"content", block.toolResult.is_string()
+                            ? block.toolResult.get<std::string>()
+                            : block.toolResult.dump()}
+                    };
+                    msgs.push_back(std::move(toolResult));
+
+                    // Keep the function result as a standard tool message, then
+                    // attach any returned image in a separate user message. This
+                    // works with Chat Completions servers that only accept text
+                    // in role=tool messages.
+                    if (!block.base64Data.empty()) {
+                        deferredToolImages.push_back({{"type", "text"},
+                            {"text", "Visual result returned by " + block.toolUseId + "."}});
+                        deferredToolImages.push_back({{"type", "image_url"},
+                            {"image_url", {{"url", "data:" +
+                                (block.mediaType.empty() ? std::string("image/jpeg") : block.mediaType) +
+                                ";base64," + block.base64Data}}}});
+                    }
                 }
             }
+            continue;
+        }
+
+        if (m.value("role", "") != "tool" && msg.role == MessageRole::USER) {
+            for (const auto& block : msg.content) {
+                if (block.type != ContentBlockType::IMAGE || block.base64Data.empty()) continue;
+                visualContent.push_back({{"type", "image_url"},
+                    {"image_url", {{"url", "data:" +
+                        (block.mediaType.empty() ? std::string("image/jpeg") : block.mediaType) +
+                        ";base64," + block.base64Data}}}});
+            }
+        }
+
+        if (m.value("role", "") != "tool") {
+            const bool hasImages = std::any_of(visualContent.begin(), visualContent.end(),
+                [](const nlohmann::json& block) { return block.value("type", "") == "image_url"; });
+            m["content"] = (msg.role == MessageRole::USER && hasImages)
+                ? std::move(visualContent)
+                : nlohmann::json(text);
         }
 
         msgs.push_back(std::move(m));
     }
+    flushToolImages();
     body["messages"] = std::move(msgs);
 
     // Tools (OpenAI function calling format)
@@ -217,29 +260,33 @@ void OpenAICompatClient::streamChat(
 
     std::string bodyStr = body.dump();
 
-    // Track tool call state across chunks
-    std::string currentToolId, currentToolName, currentToolArgs;
+    struct ToolCallState {
+        std::string id;
+        std::string name;
+        std::string arguments;
+    };
+    std::map<int, ToolCallState> toolCalls;
 
     StreamParser parser([&](const StreamParser::SSEEvent& event) {
         if (event.data == "[DONE]") {
             StreamEvent stop;
             stop.type = StreamEvent::EVT_STOP;
-            stop.stopReason = currentToolName.empty() ? "end_turn" : "tool_use";
+            stop.stopReason = toolCalls.empty() ? "end_turn" : "tool_use";
 
-            // Emit accumulated tool call if any
-            if (!currentToolName.empty()) {
+            for (const auto& [index, state] : toolCalls) {
+                if (state.name.empty()) continue;
                 StreamEvent toolEvent;
                 toolEvent.type = StreamEvent::EVT_TOOL_USE;
-                toolEvent.toolName = currentToolName;
-                toolEvent.toolUseId = currentToolId;
+                toolEvent.toolName = state.name;
+                toolEvent.toolUseId = state.id;
                 try {
-                    toolEvent.toolInput = nlohmann::json::parse(currentToolArgs);
+                    toolEvent.toolInput = nlohmann::json::parse(state.arguments);
                 } catch (...) {
                     toolEvent.toolInput = nlohmann::json::object();
                 }
                 callback(toolEvent);
-                currentToolName.clear();
             }
+            toolCalls.clear();
 
             callback(stop);
             return;
