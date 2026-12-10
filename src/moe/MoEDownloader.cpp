@@ -18,6 +18,8 @@
 #  include <windows.h>
 #  include <wincrypt.h>
 #  pragma comment(lib, "advapi32.lib")
+#elif defined(__APPLE__)
+#  include <CommonCrypto/CommonDigest.h>
 #else
 #  include <openssl/sha.h>
 #endif
@@ -35,7 +37,7 @@ int64_t MoEDownloader::fileSize(const std::string& path) {
     return ec ? 0 : static_cast<int64_t>(sz);
 }
 
-// SHA-256 of a file. Windows: CryptAPI. Linux/macOS: OpenSSL.
+// SHA-256 of a file. Windows: CryptAPI. macOS: CommonCrypto. Linux: OpenSSL.
 std::string MoEDownloader::sha256File(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
     if (!f) return {};
@@ -68,6 +70,25 @@ std::string MoEDownloader::sha256File(const std::string& path) {
     }
     CryptDestroyHash(hHash);
     CryptReleaseContext(hProv, 0);
+    return result;
+#elif defined(__APPLE__)
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    std::array<char, 65536> buf{};
+    while (f) {
+        f.read(buf.data(), buf.size());
+        auto n = static_cast<CC_LONG>(f.gcount());
+        if (n == 0) break;
+        CC_SHA256_Update(&ctx, buf.data(), n);
+    }
+    std::array<unsigned char, CC_SHA256_DIGEST_LENGTH> raw{};
+    CC_SHA256_Final(raw.data(), &ctx);
+    char hex[3];
+    std::string result;
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; ++i) {
+        std::snprintf(hex, sizeof hex, "%02x", raw[i]);
+        result += hex;
+    }
     return result;
 #else
     SHA256_CTX ctx;
