@@ -1,5 +1,6 @@
 ﻿#include "RemoteAPIClient.h"
 #include "APIError.h"
+#include "StreamTimeout.h"
 #include "../config/Config.h"
 #include "../core/PredictiveEngine.h"
 #include "../license/LicenseCore.h"
@@ -123,19 +124,21 @@ static bool modelSupportsEffort(const std::string& model) {
 // intent to the user's "ultra" ask).
 static std::string normalizeEffortForModel(const std::string& effort,
                                            const std::string& model) {
-    if (effort.empty()) return effort;
-    if (effort == "none" || effort == "minimal") {
+    std::string normalized = effort;
+    if (normalized.empty()) return normalized;
+    if (normalized == "persistent" || normalized == "none") return {};
+    if (normalized == "ultra") normalized = "xhigh";
+    if (normalized == "minimal") {
         // GPT behind a Messages-compatible gateway: preserve the requested level
         // for the translator. Native Claude does not accept these two levels.
-        if (model.rfind("gpt-", 0) == 0) return effort;
-        if (effort == "none") return {};
+        if (model.rfind("gpt-", 0) == 0) return normalized;
         return "low";
     }
     static const char* kValid[] = {"low", "medium", "high", "xhigh", "max"};
     bool ok = false;
-    for (auto* v : kValid) if (effort == v) { ok = true; break; }
+    for (auto* v : kValid) if (normalized == v) { ok = true; break; }
     if (!ok) return "high";  // unknown level -> safe middle-high
-    if (effort == "max") {
+    if (normalized == "max") {
         std::string m = stripOneMSuffix(model);
         for (auto& c : m) c = (char)std::tolower((unsigned char)c);
         bool maxOk = (m.find("opus-4-6") != std::string::npos) ||
@@ -144,7 +147,7 @@ static std::string normalizeEffortForModel(const std::string& effort,
                      (m.find("fable5") != std::string::npos);
         if (!maxOk) return "xhigh";
     }
-    return effort;
+    return normalized;
 }
 
 
@@ -423,7 +426,8 @@ nlohmann::json RemoteAPIClient::buildRequestBody(
         // display="omitted" strips reasoning tokens from the response stream.
         if (effortToSend != "none")
             body["thinking"] = {{"type", "adaptive"}, {"display", "omitted"}};
-    } else if (config.thinkingEnabled) {
+    } else if (config.thinkingEnabled && config.effort != "none" &&
+               config.effort != "persistent") {
         // Fallback: model doesn't support native effort — use the legacy
         // extended-thinking budget mechanism.
         body["thinking"]["type"] = "enabled";
@@ -510,11 +514,8 @@ nlohmann::json RemoteAPIClient::buildRequestBody(
 struct CurlStreamCtx {
     closecrab::StreamParser* parser;
     std::string rawResponse;
-    // Stall diagnostics. Mirrors Claude Code's `tengu_streaming_stall` telemetry:
-    // it warns whenever the gap between two SSE events exceeds 30s, which is how
-    // a half-dead proxy becomes visible BEFORE the idle timeout fires. Purely
-    // local state, owned by the caller's stack frame, so there is nothing here
-    // that can outlive the transfer (unlike the removed idle watchdog below).
+    // Diagnostic only. A gap between received chunks does not abort the stream.
+    // The curl low-speed timeout below handles a truly silent connection.
     std::chrono::steady_clock::time_point lastChunkAt{};
     int stallCount = 0;
 };
@@ -569,8 +570,8 @@ static size_t curlStreamCallback(char* ptr, size_t size, size_t nmemb, void* use
                 now - ctx->lastChunkAt).count();
             if (gapMs > 30000) {
                 ctx->stallCount++;
-                spdlog::warn("Streaming stall detected: {:.1f}s gap between events "
-                             "(stall #{}) — upstream or proxy is buffering/half-dead",
+                spdlog::warn("Stream data gap: {:.1f}s between received chunks "
+                             "(gap #{}) — upstream or proxy may be buffering",
                              gapMs / 1000.0, ctx->stallCount);
             }
         }
@@ -594,41 +595,10 @@ static size_t curlStreamCallback(char* ptr, size_t size, size_t nmemb, void* use
 // CURL progress callbacks are unreliable with some CURL/proxy combinations.
 //
 // REPLACED by CURLOPT_LOW_SPEED_LIMIT/TIME (see performCurlSSE). That is the
-// same policy Claude Code implements in JS as its stream idle timeout
-// (CLAUDE_STREAM_IDLE_TIMEOUT_MS, default 90000), but enforced inside libcurl's
-// own transfer loop instead of a user callback that touches shared state — so
-// it cannot reintroduce the 0xC0000005. The old crash came from a callback doing
-// timing work on possibly-freed state, not from having an idle policy at all.
+// the same timeout override variable used by Claude Code and applies it inside
+// libcurl's transfer loop instead of a callback that touches shared state.
 
 namespace closecrab {
-
-// Stream idle timeout, in seconds. A streaming Anthropic response emits SSE
-// events (including `ping`) continuously; if nothing arrives for this long the
-// connection is dead or the proxy is black-holing it, and waiting out the full
-// CURLOPT_TIMEOUT=600 is what made CloseCrab look frozen for ten minutes at a
-// time. Claude Code's default is 90s (CLAUDE_STREAM_IDLE_TIMEOUT_MS); we use the
-// same value and honour the same env var so the two can be tuned identically.
-// Generous vs. real thinking pauses: extended thinking still pings well inside 90s.
-static long streamIdleTimeoutSeconds() {
-    // Parenthesised std::max/std::min throughout this file: <windows.h> arrives
-    // via a transitive include without NOMINMAX, so bare std::max(...) is eaten
-    // by the max() macro.
-    if (const char* env = std::getenv("CLAUDE_STREAM_IDLE_TIMEOUT_MS")) {
-        try {
-            long ms = std::stol(env);
-            if (ms > 0) return (std::max)(10L, ms / 1000);
-        } catch (...) { /* fall through to default */ }
-    }
-    if (const char* env = std::getenv("CLOSECRAB_STREAM_IDLE_TIMEOUT_MS")) {
-        try {
-            long ms = std::stol(env);
-            if (ms > 0) return (std::max)(10L, ms / 1000);
-        } catch (...) { /* fall through to default */ }
-    }
-    return 90;
-}
-
-
 
 void RemoteAPIClient::handleSSEEvent(
     const StreamParser::SSEEvent& event,
@@ -897,17 +867,16 @@ static void performCurlSSE(
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 600L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 30L);
 
-    // Stream idle timeout. THE fix for "动不动就卡住": without this, a proxy that
+    // Stream idle timeout. Without this, a proxy that
     // accepts the POST and then stops sending holds the transfer open for the
     // full 600s CURLOPT_TIMEOUT — and because that error is retryable, the retry
     // loop repeats it, so a single stuck turn could sit there for over an hour
-    // before surfacing anything. LOW_SPEED_LIMIT=1 byte / LOW_SPEED_TIME=90s
-    // means "abort if under 1 B/s for 90s", i.e. abort only on a genuinely silent
-    // connection. Anthropic streams send `ping` events during long thinking
-    // pauses, so real work never trips this; only dead connections do. Fails as
-    // CURLE_OPERATION_TIMEDOUT → NETWORK_ERROR → normal retry, but in 90s
-    // instead of 600s. (The earlier "No LOW_SPEED (kills thinking pauses)" note
-    // was written when the threshold under consideration was seconds, not 90s.)
+    // before surfacing anything. LOW_SPEED_LIMIT=1 byte / LOW_SPEED_TIME=300s
+    // means "abort if under 1 B/s for 300s", allowing slow model startup and
+    // long thinking pauses while still bounding a genuinely silent connection.
+    // Anthropic streams send `ping` events during long thinking pauses, so real
+    // work normally never trips this. Fails as CURLE_OPERATION_TIMEDOUT →
+    // NETWORK_ERROR → normal retry, but in 300s instead of 600s.
     curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
     curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, closecrab::streamIdleTimeoutSeconds());
 
@@ -1163,9 +1132,9 @@ void RemoteAPIClient::streamChat(
     // attempt can itself sit in the network for up to CURLOPT_TIMEOUT. In the
     // 2026-08-02 log that combination kept one turn retrying from 20:33 to
     // 20:42 (9 min) and then again 20:53+ with nothing shown but a spinner.
-    // The real client bounds the whole thing too; we cap at 3 minutes of retry
-    // wall-clock and stop with whatever we have.
-    const auto retryDeadline = std::chrono::steady_clock::now() + std::chrono::minutes(3);
+    // Bound repeated network failures while giving high-effort models time to
+    // produce a first token and at least one retry after the idle timeout.
+    const auto retryDeadline = std::chrono::steady_clock::now() + std::chrono::minutes(10);
 
     // Server-supplied retry pacing from the last failed attempt (-1 = none).
     long lastRetryAfterMs = -1;
@@ -1444,7 +1413,7 @@ void RemoteAPIClient::streamChat(
             // Wall-clock budget check. Without this, MAX_RETRIES x (up to 600s in
             // the network + up to ~30s backoff) is an unbounded-feeling freeze.
             if (std::chrono::steady_clock::now() >= retryDeadline) {
-                spdlog::error("Retry budget exhausted after {} attempts (3 min wall clock) "
+                spdlog::error("Retry budget exhausted after {} attempts (10 min wall clock) "
                               "— giving up so the turn does not hang indefinitely. "
                               "Last error: {}", attempt, e.what());
                 throw;

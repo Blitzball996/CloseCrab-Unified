@@ -660,25 +660,26 @@ public:
     }
 };
 
-// /effort - set reasoning effort level (Claude Code 2.1.x native effort)
+// /effort - set the Codex-style reasoning effort level
 class EffortCommand : public Command {
 public:
     std::string getName() const override { return "effort"; }
-    std::string getDescription() const override { return "Set reasoning effort (none/minimal/low/medium/high/xhigh; Claude: max)"; }
+    std::string getDescription() const override { return "Set reasoning effort (none/minimal/low/medium/high/xhigh/max/ultra/persistent)"; }
 
     CommandResult execute(const std::string& args, CommandContext& ctx) override {
         if (args.empty()) {
             ctx.print("Current effort: " + ctx.appState->thinkingConfig.effort + "\n");
-            ctx.print("Usage: /effort [none|minimal|low|medium|high|xhigh|max]\n");
-            ctx.print("  xhigh = \"ultra\" (Claude Code ultracode runs here); max is Opus/Fable only.\n");
+            ctx.print("Usage: /effort [none|minimal|low|medium|high|xhigh|max|ultra|persistent]\n");
+            ctx.print("  ultra selects the model's highest supported effort; persistent disables reasoning.\n");
+            ctx.print("  max is model-dependent. Unsupported choices may be rejected by the provider.\n");
             ctx.print("  Saved to config.yaml (api.effort) so it survives restart.\n");
             return CommandResult::ok();
         }
-        // Accepts any case + "ultra"/"ultracode"; "" means not a valid level.
+        // Accepts any case + the "ultracode" alias; "" means invalid.
         std::string level = normalizeEffortLevel(args);
         if (level.empty()) {
             ctx.print("Unknown effort level '" + args + "'. "
-                      "Use: none, minimal, low, medium, high, xhigh (or extra high); max is Claude-only.\n");
+                      "Use: none, minimal, low, medium, high, xhigh, max, ultra, or persistent.\n");
             return CommandResult::ok();
         }
 
@@ -688,7 +689,6 @@ public:
         // the xhigh default on every restart and looked like it wasn't settable.
         bool saved = Config::getInstance().setString("api.effort", level);
         ctx.print("Effort set to: " + level +
-                  (level == "xhigh" ? " (ultra)" : "") +
                   (saved ? " (saved to config)\n" : " (session only -- config not writable)\n"));
         return CommandResult::ok();
     }

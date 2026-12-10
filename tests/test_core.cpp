@@ -11,6 +11,10 @@ using namespace closecrab;
 TEST(ReasoningEffort, NormalizesCodexLevelsAndAliases) {
     EXPECT_EQ(normalizeEffortLevel("NONE"), "none");
     EXPECT_EQ(normalizeEffortLevel("minimal"), "minimal");
+    EXPECT_EQ(normalizeEffortLevel("ultra"), "ultra");
+    EXPECT_EQ(normalizeEffortLevel("ultracode"), "ultra");
+    EXPECT_EQ(normalizeEffortLevel("persistent"), "persistent");
+    EXPECT_EQ(normalizeEffortLevel("max"), "max");
     EXPECT_EQ(normalizeEffortLevel("extra high"), "xhigh");
     EXPECT_TRUE(normalizeEffortLevel("unrecognized").empty());
 }
@@ -23,11 +27,19 @@ TEST(ReasoningEffort, AppliesDisabledAndFallbackBudgets) {
     EXPECT_EQ(config.budgetTokens, 0);
 
     applyEffortLevel(config, "minimal");
+    EXPECT_TRUE(config.enabled);
+    EXPECT_EQ(config.budgetTokens, 1024);
+
+    applyEffortLevel(config, "ultra");
+    EXPECT_TRUE(config.enabled);
+    EXPECT_EQ(config.budgetTokens, 32000);
+
+    applyEffortLevel(config, "persistent");
     EXPECT_FALSE(config.enabled);
     EXPECT_EQ(config.budgetTokens, 0);
 
     applyEffortLevel(config, "low");
-    EXPECT_FALSE(config.enabled);
+    EXPECT_TRUE(config.enabled);
     EXPECT_EQ(config.budgetTokens, 5000);
 }
 

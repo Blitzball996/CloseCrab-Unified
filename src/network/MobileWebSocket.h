@@ -43,29 +43,33 @@ public:
         return instance;
     }
 
-    // Helper: test if port is truly free (work around SO_REUSEADDR letting multiple bind to same port)
+    // Bind a temporary socket to check the same wildcard address used below.
+    // A connect-and-close probe creates a malformed HTTP request on an active
+    // WebSocket listener, which emits a noisy HTTP 400 for every additional app.
     static bool isPortFree(int port) {
 #ifdef _WIN32
         SOCKET sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (sock == INVALID_SOCKET) return false;
+        BOOL exclusive = TRUE;
+        setsockopt(sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+                   reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
         addr.sin_port = htons(port);
-        // Try to connect: if succeeds, someone is listening = port busy
-        bool busy = (connect(sock, (sockaddr*)&addr, sizeof(addr)) == 0);
+        const bool free = bind(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0;
         closesocket(sock);
-        return !busy;  // free if connect failed
+        return free;
 #else
         int sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (sock < 0) return false;
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
         addr.sin_port = htons(port);
-        bool busy = (connect(sock, (sockaddr*)&addr, sizeof(addr)) == 0);
+        const bool free = bind(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0;
         close(sock);
-        return !busy;
+        return free;
 #endif
     }
 

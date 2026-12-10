@@ -31,20 +31,20 @@ struct ModelUsage {
 struct ThinkingConfig {
     bool enabled = false;
     int budgetTokens = 10000;
-    // Reasoning effort level. GPT-compatible APIs also accept "none" and
-    // "minimal". Claude effort-capable models receive output_config.effort.
+    // Codex-style selection. Provider adapters resolve UI aliases such as
+    // "ultra" and "persistent" to model/API-specific values.
     std::string effort = "xhigh";
 };
 
-// Normalize a user-supplied effort string. Accepts any case plus the
-// "ultra"/"ultracode" aliases (Claude Code's ultracode runs at xhigh).
+// Normalize a user-supplied effort string without resolving model-dependent
+// aliases. Provider adapters do that when building the API request.
 // Returns "" for unsupported values.
 inline std::string normalizeEffortLevel(std::string level) {
     for (auto& c : level) c = (char)std::tolower((unsigned char)c);
-    if (level == "ultra" || level == "ultracode" || level == "extra high" ||
-        level == "extra-high") return "xhigh";
+    if (level == "ultracode") return "ultra";
+    if (level == "extra high" || level == "extra-high") return "xhigh";
     if (level == "none" || level == "minimal" || level == "low" || level == "medium" || level == "high" ||
-        level == "xhigh" || level == "max") return level;
+        level == "xhigh" || level == "max" || level == "ultra" || level == "persistent") return level;
     return "";
 }
 
@@ -55,12 +55,13 @@ inline std::string normalizeEffortLevel(std::string level) {
 // three paths set exactly the same state.
 inline void applyEffortLevel(ThinkingConfig& tc, const std::string& level) {
     tc.effort = level;
-    if (level == "low")         tc.budgetTokens = 5000;
+    if (level == "minimal")    tc.budgetTokens = 1024;
+    else if (level == "low")   tc.budgetTokens = 5000;
     else if (level == "medium") tc.budgetTokens = 10000;
     else if (level == "high")   tc.budgetTokens = 20000;
-    else                        tc.budgetTokens = 32000;  // xhigh / max
-    if (level == "none" || level == "minimal") tc.budgetTokens = 0;
-    tc.enabled = (level != "none" && level != "minimal" && level != "low");
+    else                        tc.budgetTokens = 32000;  // xhigh / max / ultra
+    if (level == "none" || level == "persistent") tc.budgetTokens = 0;
+    tc.enabled = (level != "none" && level != "persistent");
 }
 
 // ============================================================

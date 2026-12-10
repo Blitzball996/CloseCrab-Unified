@@ -66,7 +66,7 @@ inline bool isRetryable(APIErrorType type) {
 // Retry helper: calls fn up to maxRetries times with exponential backoff
 // fn should return true on success, throw APIError on failure
 template<typename Fn>
-void withRetry(Fn fn, int maxRetries = 5) {
+void withRetry(Fn fn, int maxRetries = 5, std::function<bool()> canRetry = {}) {
     int attempt = 0;
     while (true) {
         try {
@@ -74,7 +74,7 @@ void withRetry(Fn fn, int maxRetries = 5) {
             return; // Success
         } catch (const APIError& e) {
             attempt++;
-            if (!isRetryable(e.type) || attempt > maxRetries) {
+            if (!isRetryable(e.type) || attempt > maxRetries || (canRetry && !canRetry())) {
                 throw; // Non-retryable or exhausted retries
             }
             // Exponential backoff: 2s, 4s, 8s, 16s, 32s
