@@ -56,6 +56,19 @@ inline APIErrorType classifyHttpStatus(long httpStatus) {
     }
 }
 
+inline int anthropicStreamErrorHttpStatus(const std::string& errorType) {
+    if (errorType == "authentication_error") return 401;
+    if (errorType == "permission_error") return 403;
+    if (errorType == "invalid_request_error") return 400;
+    if (errorType == "not_found_error") return 404;
+    if (errorType == "request_too_large") return 413;
+    if (errorType == "rate_limit_error") return 429;
+    if (errorType == "api_error") return 500;
+    if (errorType == "timeout_error") return 504;
+    if (errorType == "overloaded_error") return 529;
+    return 0;
+}
+
 inline bool isRetryable(APIErrorType type) {
     return type == APIErrorType::RATE_LIMIT
         || type == APIErrorType::OVERLOADED

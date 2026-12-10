@@ -518,6 +518,9 @@ struct CurlStreamCtx {
     // The curl low-speed timeout below handles a truly silent connection.
     std::chrono::steady_clock::time_point lastChunkAt{};
     int stallCount = 0;
+    int streamErrorStatus = 0;
+    std::string streamErrorType;
+    std::string streamErrorMessage;
 };
 
 // Captures `retry-after` / `retry-after-ms` from the response headers into a
@@ -579,6 +582,7 @@ static size_t curlStreamCallback(char* ptr, size_t size, size_t nmemb, void* use
 
         std::string chunk(ptr, totalSize);
         ctx->parser->feed(chunk);
+        if (ctx->streamErrorStatus != 0 || !ctx->streamErrorType.empty()) return 0;
         // Cap raw response accumulation to prevent OOM on huge streams
         if (ctx->rawResponse.size() < 200000) {
             ctx->rawResponse += chunk;
@@ -606,7 +610,10 @@ void RemoteAPIClient::handleSSEEvent(
     std::string& currentToolName,
     std::string& currentToolId,
     std::string& currentToolJson,
-    bool* streamedAnything
+    bool* streamedAnything,
+    int* streamErrorStatus,
+    std::string* streamErrorType,
+    std::string* streamErrorMessage
 ) const {
     if (event.data == "[DONE]") return;
 
@@ -698,12 +705,12 @@ void RemoteAPIClient::handleSSEEvent(
                 usageEvent.usage.inputTokens = j["message"]["usage"].value("input_tokens", 0);
                 callback(usageEvent);
             }
-        } else if (eventType == "error") {
+        } else if (eventType == "error" || event.event == "error") {
             auto err = j.value("error", nlohmann::json::object());
-            StreamEvent errEvent;
-            errEvent.type = StreamEvent::EVT_ERROR;
-            errEvent.content = err.value("message", "Unknown API error");
-            callback(errEvent);
+            const std::string errorType = err.value("type", "unknown_error");
+            if (streamErrorType) *streamErrorType = errorType.empty() ? "unknown_error" : errorType;
+            if (streamErrorStatus) *streamErrorStatus = anthropicStreamErrorHttpStatus(errorType);
+            if (streamErrorMessage) *streamErrorMessage = err.value("message", "Unknown API error");
         }
     } catch (const std::exception& e) {
         spdlog::warn("Failed to parse SSE event: {}", e.what());
@@ -916,6 +923,14 @@ static void performCurlSSE(
 
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
+
+    if (!curlCtx.streamErrorType.empty()) {
+        const auto errorType = curlCtx.streamErrorType;
+        const auto message = curlCtx.streamErrorMessage;
+        const int status = curlCtx.streamErrorStatus;
+        throw closecrab::APIError(closecrab::classifyHttpStatus(status), status,
+            "Anthropic stream error (" + errorType + "): " + message);
+    }
 
     if (res != CURLE_OK) {
         std::string errMsg = std::string(curl_easy_strerror(res));
@@ -1302,11 +1317,13 @@ void RemoteAPIClient::streamChat(
             // the user sees the answer twice. The real client does not restart a
             // stream that has already produced output; neither do we.
             bool streamedAnything = false;
+            CurlStreamCtx curlCtx{nullptr, "", {}, 0};
             StreamParser parser([&](const StreamParser::SSEEvent& event) {
                 handleSSEEvent(event, callback, currentToolName, currentToolId, currentToolJson,
-                               &streamedAnything);
+                               &streamedAnything, &curlCtx.streamErrorStatus,
+                               &curlCtx.streamErrorType, &curlCtx.streamErrorMessage);
             });
-            CurlStreamCtx curlCtx{&parser, "", {}, 0};
+            curlCtx.parser = &parser;
             long retryAfterMs = -1;
             // Crash trace: log before/after CURL call to narrow down segfault location
             {

@@ -56,7 +56,10 @@ private:
     void handleSSEEvent(const StreamParser::SSEEvent& event, StreamCallback& callback,
                         std::string& currentToolName, std::string& currentToolId,
                         std::string& currentToolJson,
-                        bool* streamedAnything = nullptr) const;
+                        bool* streamedAnything = nullptr,
+                        int* streamErrorStatus = nullptr,
+                        std::string* streamErrorType = nullptr,
+                        std::string* streamErrorMessage = nullptr) const;
 
     std::string apiKey_;
     std::string baseUrl_;

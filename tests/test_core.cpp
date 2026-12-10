@@ -163,6 +163,14 @@ TEST(APIError, ClassifiesHttpStatus) {
     EXPECT_EQ(classifyHttpStatus(400), APIErrorType::INVALID_REQUEST);
 }
 
+TEST(APIError, ClassifiesAnthropicStreamErrors) {
+    EXPECT_EQ(anthropicStreamErrorHttpStatus("overloaded_error"), 529);
+    EXPECT_EQ(anthropicStreamErrorHttpStatus("rate_limit_error"), 429);
+    EXPECT_EQ(anthropicStreamErrorHttpStatus("timeout_error"), 504);
+    EXPECT_EQ(anthropicStreamErrorHttpStatus("invalid_request_error"), 400);
+    EXPECT_EQ(anthropicStreamErrorHttpStatus("unknown_error"), 0);
+}
+
 TEST(APIError, RetryableCheck) {
     EXPECT_TRUE(isRetryable(APIErrorType::RATE_LIMIT));
     EXPECT_TRUE(isRetryable(APIErrorType::SERVER_ERROR));
