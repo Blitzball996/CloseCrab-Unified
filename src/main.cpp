@@ -886,7 +886,7 @@ int main(int argc, char* argv[]) {
     // default; this flag overrides it for one session (headless/-p runs too).
     std::string effortOverride;
     app.add_option("--effort", effortOverride,
-                   "Reasoning effort: none|minimal|low|medium|high|xhigh (Claude also supports max)");
+                   "Reasoning effort: none|minimal|low|medium|high|xhigh|max|ultra|persistent");
     app.add_option("--provider", provider, "Provider: local, anthropic, openai");
     // --set-model: persist a new model name into config.yaml and exit.
     // Simpler than editing the YAML by hand, works on all platforms.
@@ -1084,7 +1084,7 @@ int main(int argc, char* argv[]) {
             if (level.empty()) {
                 std::cerr << "Unknown effort '" << effortSetting << "' — keeping "
                           << appState.thinkingConfig.effort
-                          << ". Valid: none, minimal, low, medium, high, xhigh, max (alias ultra).\n";
+                          << ". Valid: none, minimal, low, medium, high, xhigh, max, ultra, persistent.\n";
             } else {
                 applyEffortLevel(appState.thinkingConfig, level);
             }
