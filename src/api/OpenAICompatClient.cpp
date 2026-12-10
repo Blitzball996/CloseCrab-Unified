@@ -25,8 +25,17 @@ nlohmann::json OpenAICompatClient::buildRequestBody(
 ) const {
     nlohmann::json body;
     body["model"] = model_;
-    body["max_tokens"] = config.maxTokens;
-    body["temperature"] = config.temperature;
+    const bool reasoningModel = model_.rfind("gpt-5", 0) == 0 || model_.rfind("gpt-6", 0) == 0 ||
+        model_.rfind("o1", 0) == 0 || model_.rfind("o3", 0) == 0 ||
+        model_.rfind("o4", 0) == 0;
+    if (reasoningModel) {
+        body["max_completion_tokens"] = config.maxTokens;
+        if (!config.effort.empty() && config.effort != "max")
+            body["reasoning_effort"] = config.effort;
+    } else {
+        body["max_tokens"] = config.maxTokens;
+        body["temperature"] = config.temperature;
+    }
     body["stream"] = config.stream;
 
     // Build messages array in OpenAI format
@@ -310,12 +319,14 @@ void OpenAICompatClient::streamChat(
             // Tool calls
             if (delta.contains("tool_calls") && delta["tool_calls"].is_array()) {
                 for (const auto& tc : delta["tool_calls"]) {
-                    if (tc.contains("id")) currentToolId = tc["id"].get<std::string>();
+                    const int index = tc.value("index", 0);
+                    auto& state = toolCalls[index];
+                    if (tc.contains("id")) state.id = tc["id"].get<std::string>();
                     if (tc.contains("function")) {
                         if (tc["function"].contains("name"))
-                            currentToolName = tc["function"]["name"].get<std::string>();
+                            state.name += tc["function"]["name"].get<std::string>();
                         if (tc["function"].contains("arguments"))
-                            currentToolArgs += tc["function"]["arguments"].get<std::string>();
+                            state.arguments += tc["function"]["arguments"].get<std::string>();
                     }
                 }
             }
