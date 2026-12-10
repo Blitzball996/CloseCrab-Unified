@@ -4,8 +4,32 @@
 #include "../src/core/FileStateCache.h"
 #include "../src/api/APIError.h"
 #include "../src/permissions/PermissionEngine.h"
+#include "../src/core/AppState.h"
 
 using namespace closecrab;
+
+TEST(ReasoningEffort, NormalizesCodexLevelsAndAliases) {
+    EXPECT_EQ(normalizeEffortLevel("NONE"), "none");
+    EXPECT_EQ(normalizeEffortLevel("minimal"), "minimal");
+    EXPECT_EQ(normalizeEffortLevel("extra high"), "xhigh");
+    EXPECT_TRUE(normalizeEffortLevel("unrecognized").empty());
+}
+
+TEST(ReasoningEffort, AppliesDisabledAndFallbackBudgets) {
+    ThinkingConfig config;
+
+    applyEffortLevel(config, "none");
+    EXPECT_FALSE(config.enabled);
+    EXPECT_EQ(config.budgetTokens, 0);
+
+    applyEffortLevel(config, "minimal");
+    EXPECT_FALSE(config.enabled);
+    EXPECT_EQ(config.budgetTokens, 0);
+
+    applyEffortLevel(config, "low");
+    EXPECT_FALSE(config.enabled);
+    EXPECT_EQ(config.budgetTokens, 5000);
+}
 
 // ============================================================
 // StreamParser tests

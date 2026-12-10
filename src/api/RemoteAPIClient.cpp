@@ -124,6 +124,13 @@ static bool modelSupportsEffort(const std::string& model) {
 static std::string normalizeEffortForModel(const std::string& effort,
                                            const std::string& model) {
     if (effort.empty()) return effort;
+    if (effort == "none" || effort == "minimal") {
+        // GPT behind a Messages-compatible gateway: preserve the requested level
+        // for the translator. Native Claude does not accept these two levels.
+        if (model.rfind("gpt-", 0) == 0) return effort;
+        if (effort == "none") return {};
+        return "low";
+    }
     static const char* kValid[] = {"low", "medium", "high", "xhigh", "max"};
     bool ok = false;
     for (auto* v : kValid) if (effort == v) { ok = true; break; }
@@ -414,7 +421,8 @@ nlohmann::json RemoteAPIClient::buildRequestBody(
         // with output_config.effort on effort-capable models. They no longer conflict;
         // the server treats "adaptive" as "let the model self-allocate" and
         // display="omitted" strips reasoning tokens from the response stream.
-        body["thinking"] = {{"type", "adaptive"}, {"display", "omitted"}};
+        if (effortToSend != "none")
+            body["thinking"] = {{"type", "adaptive"}, {"display", "omitted"}};
     } else if (config.thinkingEnabled) {
         // Fallback: model doesn't support native effort — use the legacy
         // extended-thinking budget mechanism.

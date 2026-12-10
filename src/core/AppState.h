@@ -31,20 +31,19 @@ struct ModelUsage {
 struct ThinkingConfig {
     bool enabled = false;
     int budgetTokens = 10000;
-    // Reasoning effort level (Claude Code 2.1.x native effort). One of:
-    // "low" | "medium" | "high" | "xhigh" | "max". Default xhigh = "ultra"
-    // (Claude Code's ultracode runs at xhigh). Sent to the API as
-    // output_config.effort on effort-capable models (opus-4-6+, opus-4-8...).
+    // Reasoning effort level. GPT-compatible APIs also accept "none" and
+    // "minimal". Claude effort-capable models receive output_config.effort.
     std::string effort = "xhigh";
 };
 
 // Normalize a user-supplied effort string. Accepts any case plus the
 // "ultra"/"ultracode" aliases (Claude Code's ultracode runs at xhigh).
-// Returns "" when the level isn't one of low/medium/high/xhigh/max.
+// Returns "" for unsupported values.
 inline std::string normalizeEffortLevel(std::string level) {
     for (auto& c : level) c = (char)std::tolower((unsigned char)c);
-    if (level == "ultra" || level == "ultracode") level = "xhigh";
-    if (level == "low" || level == "medium" || level == "high" ||
+    if (level == "ultra" || level == "ultracode" || level == "extra high" ||
+        level == "extra-high") return "xhigh";
+    if (level == "none" || level == "minimal" || level == "low" || level == "medium" || level == "high" ||
         level == "xhigh" || level == "max") return level;
     return "";
 }
@@ -60,7 +59,8 @@ inline void applyEffortLevel(ThinkingConfig& tc, const std::string& level) {
     else if (level == "medium") tc.budgetTokens = 10000;
     else if (level == "high")   tc.budgetTokens = 20000;
     else                        tc.budgetTokens = 32000;  // xhigh / max
-    tc.enabled = (level != "low");
+    if (level == "none" || level == "minimal") tc.budgetTokens = 0;
+    tc.enabled = (level != "none" && level != "minimal" && level != "low");
 }
 
 // ============================================================

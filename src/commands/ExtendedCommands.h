@@ -664,12 +664,12 @@ public:
 class EffortCommand : public Command {
 public:
     std::string getName() const override { return "effort"; }
-    std::string getDescription() const override { return "Set reasoning effort (low/medium/high/xhigh/max)"; }
+    std::string getDescription() const override { return "Set reasoning effort (none/minimal/low/medium/high/xhigh; Claude: max)"; }
 
     CommandResult execute(const std::string& args, CommandContext& ctx) override {
         if (args.empty()) {
             ctx.print("Current effort: " + ctx.appState->thinkingConfig.effort + "\n");
-            ctx.print("Usage: /effort [low|medium|high|xhigh|max]\n");
+            ctx.print("Usage: /effort [none|minimal|low|medium|high|xhigh|max]\n");
             ctx.print("  xhigh = \"ultra\" (Claude Code ultracode runs here); max is Opus/Fable only.\n");
             ctx.print("  Saved to config.yaml (api.effort) so it survives restart.\n");
             return CommandResult::ok();
@@ -678,7 +678,7 @@ public:
         std::string level = normalizeEffortLevel(args);
         if (level.empty()) {
             ctx.print("Unknown effort level '" + args + "'. "
-                      "Use: low, medium, high, xhigh, max (or ultra).\n");
+                      "Use: none, minimal, low, medium, high, xhigh (or extra high); max is Claude-only.\n");
             return CommandResult::ok();
         }
 
