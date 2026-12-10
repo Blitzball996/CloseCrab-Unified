@@ -82,7 +82,7 @@ public:
         for (int attempt = 0; attempt < 20; ++attempt) {
             // Check port is truly free before creating server (avoids SO_REUSEADDR trap)
             if (!isPortFree(port)) {
-                spdlog::warn("MobileWebSocket port {} busy (connect test), trying next...", port);
+                spdlog::warn("MobileWebSocket port {} busy (bind probe), trying next...", port);
                 port++;
                 continue;
             }
