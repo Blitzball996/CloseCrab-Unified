@@ -96,7 +96,7 @@ jobs:
 
   build-macos:
     name: build-macos (universal)
-    runs-on: macos-14   # Apple Silicon runner cross-builds a universal (arm64 + x86_64) binary
+    runs-on: macos-15   # Apple Silicon runner cross-builds a universal (arm64 + x86_64) binary
     env:
       MACOSX_DEPLOYMENT_TARGET: "10.15"
     steps:
