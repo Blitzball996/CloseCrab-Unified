@@ -3,6 +3,7 @@
 #include <string>
 #include <map>
 #include <set>
+#include <algorithm>
 #include <atomic>
 #include <mutex>
 #include <cstdint>
@@ -38,13 +39,19 @@ struct ThinkingConfig {
 
 // Normalize a user-supplied effort string without resolving model-dependent
 // aliases. Provider adapters do that when building the API request.
-// Returns "" for unsupported values.
+// Returns "" for malformed values. Besides presets, accept bounded model-defined
+// effort identifiers so model catalogs can add levels without a core release.
 inline std::string normalizeEffortLevel(std::string level) {
     for (auto& c : level) c = (char)std::tolower((unsigned char)c);
     if (level == "ultracode") return "ultra";
     if (level == "extra high" || level == "extra-high") return "xhigh";
     if (level == "none" || level == "minimal" || level == "low" || level == "medium" || level == "high" ||
         level == "xhigh" || level == "max" || level == "ultra" || level == "persistent") return level;
+    if (!level.empty() && level.size() <= 40 &&
+        std::isalpha((unsigned char)level.front()) &&
+        std::all_of(level.begin(), level.end(), [](unsigned char c) {
+            return std::isalnum(c) || c == '-' || c == '_';
+        })) return level;
     return "";
 }
 

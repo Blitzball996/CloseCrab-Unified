@@ -3,6 +3,7 @@
 #include "StreamTimeout.h"
 #include "../config/Config.h"
 #include "../core/PredictiveEngine.h"
+#include "../core/AppState.h"
 #include "../license/LicenseCore.h"
 #include "../utils/Trace.h"
 #include "../utils/UUID.h"
@@ -137,7 +138,7 @@ static std::string normalizeEffortForModel(const std::string& effort,
     static const char* kValid[] = {"low", "medium", "high", "xhigh", "max"};
     bool ok = false;
     for (auto* v : kValid) if (normalized == v) { ok = true; break; }
-    if (!ok) return "high";  // unknown level -> safe middle-high
+    if (!ok) return normalizeEffortLevel(normalized).empty() ? "high" : normalized;
     if (normalized == "max") {
         std::string m = stripOneMSuffix(model);
         for (auto& c : m) c = (char)std::tolower((unsigned char)c);

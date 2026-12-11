@@ -16,6 +16,9 @@ TEST(ReasoningEffort, NormalizesCodexLevelsAndAliases) {
     EXPECT_EQ(normalizeEffortLevel("persistent"), "persistent");
     EXPECT_EQ(normalizeEffortLevel("max"), "max");
     EXPECT_EQ(normalizeEffortLevel("extra high"), "xhigh");
+    EXPECT_EQ(normalizeEffortLevel("reasoning_v2"), "reasoning_v2");
+    EXPECT_TRUE(normalizeEffortLevel("custom value").empty());
+    EXPECT_TRUE(normalizeEffortLevel(std::string(41, 'a')).empty());
     EXPECT_TRUE(normalizeEffortLevel("unrecognized").empty());
 }
 

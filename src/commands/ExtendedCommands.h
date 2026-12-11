@@ -669,7 +669,7 @@ public:
     CommandResult execute(const std::string& args, CommandContext& ctx) override {
         if (args.empty()) {
             ctx.print("Current effort: " + ctx.appState->thinkingConfig.effort + "\n");
-            ctx.print("Usage: /effort [none|minimal|low|medium|high|xhigh|max|ultra|persistent]\n");
+            ctx.print("Usage: /effort [none|minimal|low|medium|high|xhigh|max|ultra|persistent|model-specific-level]\n");
             ctx.print("  ultra selects the model's highest supported effort; persistent disables reasoning.\n");
             ctx.print("  max is model-dependent. Unsupported choices may be rejected by the provider.\n");
             ctx.print("  Saved to config.yaml (api.effort) so it survives restart.\n");
@@ -679,7 +679,7 @@ public:
         std::string level = normalizeEffortLevel(args);
         if (level.empty()) {
             ctx.print("Unknown effort level '" + args + "'. "
-                      "Use: none, minimal, low, medium, high, xhigh, max, ultra, or persistent.\n");
+                      "Use a preset level or a model-specific identifier (letters, numbers, '-' and '_' only).\n");
             return CommandResult::ok();
         }
 
