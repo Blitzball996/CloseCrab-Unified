@@ -92,28 +92,30 @@ public:
         server_->setOnClientMessageCallback([this](std::shared_ptr<ix::ConnectionState> state,
             ix::WebSocket& ws, const ix::WebSocketMessagePtr& msg) {
             if (msg->type == ix::WebSocketMessageType::Open) {
-                std::lock_guard<std::mutex> lock(mutex_);
-                std::string cid = std::to_string(reinterpret_cast<uintptr_t>(&ws));
-                clients_.push_back(&ws);
-                clientIdMap_[cid] = &ws;
-                wsToClientId_[&ws] = cid;
-                spdlog::info("Mobile client connected: {} (total: {})", cid, clients_.size());
-                // Send client their ID
-                nlohmann::json welcome = {{"type", "connected"}, {"clientId", cid}};
-                ws.send(welcome.dump());
-            } else if (msg->type == ix::WebSocketMessageType::Close) {
-                std::lock_guard<std::mutex> lock(mutex_);
-                std::string cid = wsToClientId_[&ws];
-                clients_.erase(std::remove(clients_.begin(), clients_.end(), &ws), clients_.end());
-                clientIdMap_.erase(cid);
-                wsToClientId_.erase(&ws);
-                spdlog::info("Mobile client disconnected: {} (total: {})", cid, clients_.size());
-            } else if (msg->type == ix::WebSocketMessageType::Message) {
-                std::string cid;
+                // Keep weak references between callbacks. An abruptly closed socket
+                // can be removed from IX's client set without a Close notification.
+                std::shared_ptr<ix::WebSocket> client;
+                for (const auto& current : server_->getClients()) {
+                    if (current.get() == &ws) { client = current; break; }
+                }
+                if (!client) return;
+                const auto cid = state->getId();
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
-                    cid = wsToClientId_[&ws];
+                    for(auto it=clients_.begin();it!=clients_.end();){
+                        if(it->second.expired())it=clients_.erase(it);
+                        else ++it;
+                    }
+                    clients_[cid] = client;
                 }
+                spdlog::info("Mobile client connected: {}", cid);
+                deliver(client,nlohmann::json{{"type","connected"},{"clientId",cid}}.dump());
+            } else if (msg->type == ix::WebSocketMessageType::Close ||
+                       msg->type == ix::WebSocketMessageType::Error) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                clients_.erase(state->getId());
+            } else if (msg->type == ix::WebSocketMessageType::Message) {
+                const auto cid = state->getId();
                 handleIncoming(cid, msg->str);
             }
         });
@@ -160,11 +162,13 @@ public:
 
     // === Per-client send (Team Mode) ===
     void sendToClient(const std::string& clientId, const nlohmann::json& msg) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        auto it = clientIdMap_.find(clientId);
-        if (it != clientIdMap_.end()) {
-            it->second->send(msg.dump());
+        std::shared_ptr<ix::WebSocket> target;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto it=clients_.find(clientId);
+            if(it!=clients_.end())target=it->second.lock();
         }
+        if(target)deliver(target,msg.dump(-1,' ',false,nlohmann::json::error_handler_t::replace));
     }
 
     void sendTextToClient(const std::string& clientId, const std::string& text) {
@@ -212,20 +216,18 @@ public:
         messageHandler_ = handler;
     }
 
-    bool hasClients() const {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return !clients_.empty();
-    }
+    bool hasClients() const { return clientCount()>0; }
 
     int clientCount() const {
         std::lock_guard<std::mutex> lock(mutex_);
-        return (int)clients_.size();
+        return static_cast<int>(std::count_if(clients_.begin(),clients_.end(),
+            [](const auto& c){return !c.second.expired();}));
     }
 
     std::string getClientId(ix::WebSocket* ws) {
         std::lock_guard<std::mutex> lock(mutex_);
-        auto it = wsToClientId_.find(ws);
-        return it != wsToClientId_.end() ? it->second : "";
+        for(const auto& c:clients_)if(c.second.lock().get()==ws)return c.first;
+        return "";
     }
 
 private:
@@ -256,12 +258,24 @@ private:
         }
     }
 
-    void broadcast(const nlohmann::json& msg) {
-        std::string data = msg.dump();
-        std::lock_guard<std::mutex> lock(mutex_);
-        for (auto* client : clients_) {
-            client->send(data);
+    static void deliver(const std::shared_ptr<ix::WebSocket>& socket, const std::string& data) {
+        try {
+            if(socket->getReadyState()==ix::ReadyState::Open)socket->send(data);
+        } catch (const std::exception& e) {
+            // The local inference stream must outlive a transient remote client.
+            spdlog::warn("Mobile delivery interrupted: {}",e.what());
         }
+    }
+
+    void broadcast(const nlohmann::json& msg) {
+        std::vector<std::shared_ptr<ix::WebSocket>> targets;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for(const auto& c:clients_)if(auto client=c.second.lock())targets.push_back(std::move(client));
+        }
+        if(targets.empty())return;
+        const auto data=msg.dump(-1,' ',false,nlohmann::json::error_handler_t::replace);
+        for(const auto& client:targets)deliver(client,data);
     }
 
     void handleIncoming(const std::string& clientId, const std::string& raw) {
@@ -276,9 +290,7 @@ private:
 
     mutable std::mutex mutex_;
     std::unique_ptr<ix::WebSocketServer> server_;
-    std::vector<ix::WebSocket*> clients_;
-    std::map<std::string, ix::WebSocket*> clientIdMap_;  // clientId → ws
-    std::map<ix::WebSocket*, std::string> wsToClientId_; // ws → clientId
+    std::map<std::string,std::weak_ptr<ix::WebSocket>> clients_;
     MessageHandler messageHandler_;
     bool running_ = false;
 };
