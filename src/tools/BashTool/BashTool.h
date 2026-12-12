@@ -116,6 +116,15 @@ public:
     }
 
 private:
+    static ToolResult commandResult(const std::string& output, bool timedOut, int code) {
+        auto text = ensureUtf8(output);
+        auto result = (!timedOut && code == 0) ? ToolResult::ok(text)
+            : ToolResult::fail((timedOut ? std::string("Command timed out or cancelled") :
+                "Command exited with code " + std::to_string(code)) + "\n" + text);
+        result.data = {{"exitCode",code},{"timedOut",timedOut}};
+        return result;
+    }
+
     ToolResult runInBackground(const std::string& cmd, ToolContext& ctx) {
         // Create a task to track the background command
         auto& store = TaskStore::getInstance();
@@ -166,7 +175,7 @@ private:
 #ifdef _WIN32
         return executeWithTimeoutWin32(cmd, timeoutMs, abortFlag, streamCb, cwd, sessionCwdOut, localMoE);
 #else
-        return executeWithTimeoutPosix(cmd, timeoutMs, abortFlag);
+        return executeWithTimeoutPosix(cmd, timeoutMs, abortFlag, cwd);
 #endif
     }
 
@@ -284,7 +293,7 @@ private:
             DWORD bytesRead;
             while (true) {
                 DWORD toRead = sizeof(buf) - 1;
-                if (localMoE) {
+                {
                 DWORD available = 0;
                 if (!PeekNamedPipe(hReadPipe, nullptr, 0, nullptr, &available, nullptr)) break;
                 if (available == 0) {
@@ -310,11 +319,17 @@ private:
         });
 
         // Wait with timeout
-        DWORD waitResult = WaitForSingleObject(pi.hProcess, static_cast<DWORD>(timeoutMs));
+        const auto deadline = std::chrono::steady_clock::now()+std::chrono::milliseconds(timeoutMs);
+        DWORD waitResult;
+        do {
+            waitResult=WaitForSingleObject(pi.hProcess,100);
+        } while(waitResult==WAIT_TIMEOUT && std::chrono::steady_clock::now()<deadline &&
+                !(abortFlag && abortFlag->load()));
 
         bool timedOut = false;
         if (waitResult == WAIT_TIMEOUT || (abortFlag && abortFlag->load())) {
             TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess,1000);
             timedOut = true;
         }
 
@@ -352,10 +367,10 @@ private:
             std::remove(cwdFile.c_str());
         }
 
-        return ToolResult::ok(ensureUtf8(output));
+        return commandResult(output, timedOut, static_cast<int>(exitCode));
     }
 #else
-    ToolResult executeWithTimeoutPosix(const std::string& cmd, int timeoutMs, std::atomic<bool>* abortFlag) {
+    ToolResult executeWithTimeoutPosix(const std::string& cmd, int timeoutMs, std::atomic<bool>* abortFlag, const std::string& cwd) {
         int pipefd[2];
         if (pipe(pipefd) == -1) return ToolResult::fail("Failed to create pipe");
 
@@ -372,6 +387,7 @@ private:
             dup2(pipefd[1], STDOUT_FILENO);
             dup2(pipefd[1], STDERR_FILENO);
             close(pipefd[1]);
+            if (!cwd.empty() && chdir(cwd.c_str()) != 0) _exit(126);
             execl("/bin/sh", "sh", "-c", cmd.c_str(), nullptr);
             _exit(127);
         }
@@ -384,6 +400,7 @@ private:
         char buf[4096];
         bool timedOut = false;
 
+        int status = 0;
         // Non-blocking read with timeout
         while (true) {
             if (std::chrono::steady_clock::now() >= deadline || (abortFlag && abortFlag->load())) {
@@ -409,20 +426,19 @@ private:
                 }
             } else if (ret == 0) {
                 // Check if child exited
-                int status;
                 pid_t w = waitpid(pid, &status, WNOHANG);
                 if (w == pid) { pid = 0; break; }
             }
         }
 
         close(pipefd[0]);
-        if (pid > 0) waitpid(pid, nullptr, 0);
+        if (pid > 0 && waitpid(pid, &status, 0) != pid) return ToolResult::fail("Cannot read command status");
 
         if (timedOut) {
             output += "\n... (command timed out after " + std::to_string(timeoutMs / 1000) + "s)";
         }
 
-        return ToolResult::ok(ensureUtf8(output));
+        return commandResult(output, timedOut, WIFEXITED(status) ? WEXITSTATUS(status) : -1);
     }
 #endif
 

@@ -15,10 +15,11 @@ namespace closecrab {
 
 OpenAICompatClient::OpenAICompatClient(const std::string& apiKey,
                                          const std::string& baseUrl,
-                                         const std::string& model)
-    : apiKey_(apiKey), baseUrl_(baseUrl), model_(model) {}
+                                         const std::string& model, bool responses)
+    : apiKey_(apiKey), baseUrl_(baseUrl), model_(model), responses_(responses) {}
 
 bool OpenAICompatClient::isLocal() const {
+    if (responses_) return false; // Even loopback Responses gateways use native tools.
     return baseUrl_.find("127.0.0.1") != std::string::npos ||
            baseUrl_.find("localhost") != std::string::npos;
 }
@@ -155,7 +156,49 @@ nlohmann::json OpenAICompatClient::buildRequestBody(
         body["tools"] = std::move(tools);
     }
 
-    return body;
+    if (!responses_) return body;
+
+    // Stateless Responses requests retain the original call_id and the encrypted
+    // reasoning items returned alongside that call, only for the same endpoint.
+    using Json = nlohmann::json;
+    Json out={{"model",model_},{"stream",true},{"store",false},{"max_output_tokens",config.maxTokens},
+              {"input",Json::array()},{"include",Json::array({"reasoning.encrypted_content"})}};
+    if(!systemPrompt.empty())out["instructions"]=systemPrompt;
+    if(body.contains("reasoning_effort"))out["reasoning"]["effort"]=body["reasoning_effort"];
+    if(body.contains("tools"))for(auto& tool:body["tools"]){
+        auto fn=tool.at("function");fn["type"]="function";fn["strict"]=false;
+        out["tools"].push_back(std::move(fn));
+    }
+    std::map<std::string,Json> context;
+    for(const auto& msg:messages)for(const auto& b:msg.content)
+        if(b.type==ContentBlockType::TOOL_USE && b.responseContext.is_object())
+            context[b.toolUseId]=b.responseContext;
+    for(const auto& m:body.at("messages")){
+        const auto role=m.value("role","");
+        if(role=="system")continue;
+        if(role=="tool"){
+            out["input"].push_back({{"type","function_call_output"},{"call_id",m.at("tool_call_id")},{"output",m.at("content")}});
+            continue;
+        }
+        auto content=m.at("content");
+        if(content.is_array())for(auto& part:content){
+            if(part["type"]=="image_url"){
+                auto data=part.at("image_url").at("url");
+                part={{"type","input_image"},{"image_url",data}};
+            }else part["type"]="input_text";
+        }
+        if(!content.empty())out["input"].push_back({{"role",role},{"content",content}});
+        if(m.contains("tool_calls"))for(const auto& tc:m["tool_calls"]){
+            const auto id=tc.at("id").get<std::string>();
+            const auto found=context.find(id);
+            if(found!=context.end() && found->second.value("model","")==model_ &&
+               found->second.value("endpoint","")==baseUrl_)
+                for(const auto& item:found->second.at("items")) out["input"].push_back(item);
+            out["input"].push_back({{"type","function_call"},{"call_id",id},
+                {"name",tc.at("function").at("name")},{"arguments",tc.at("function").at("arguments")}});
+        }
+    }
+    return out;
 }
 
 // CURL callback
@@ -296,17 +339,76 @@ struct OpenAIResponse {
     std::map<int, ToolCall> tools;
     std::string reason;
     bool done = false;
+    bool responses = false;
+    std::string model, endpoint;
+    std::map<int,nlohmann::json> items;
+    bool sawText = false;
+
+    void responseEvent(const nlohmann::json& chunk) {
+        const auto type=chunk.value("type","");
+        const int index=chunk.value("output_index",0);
+        if(type=="error")throwStreamError(chunk);
+        if(type=="response.failed")throwStreamError(chunk.at("response").at("error"));
+        if(type=="response.incomplete")
+            throw APIError(APIErrorType::INCOMPLETE_RESPONSE,200,"Responses generation incomplete");
+        if(type=="response.output_text.delta" || type=="response.refusal.delta"){
+            const auto delta=chunk.value("delta","");
+            if(!delta.empty()){
+                delivered=sawText=true;
+                callback(StreamEvent::text(delta));
+            }
+        }else if(type=="response.reasoning_summary_text.delta"){
+            auto summary=chunk.value("delta","");
+            if(!summary.empty()){delivered=true;callback(StreamEvent::thinking(summary));}
+        }else if(type=="response.output_item.added"||type=="response.output_item.done"){
+            items[index]=chunk.at("item");
+        }else if(type=="response.function_call_arguments.delta"){
+            auto& item=items[index];
+            if(!item.is_object())throw APIError(APIErrorType::NETWORK_ERROR,0,"Missing function item");
+            item["arguments"]=item.value("arguments","")+chunk.at("delta").get<std::string>();
+        }else if(type=="response.function_call_arguments.done"){
+            items[index]["arguments"]=chunk.at("arguments");
+        }else if(type=="response.completed"){
+            const auto& result=chunk.at("response");
+            if(result.value("status","completed")!="completed")
+                throw APIError(APIErrorType::INCOMPLETE_RESPONSE,200,"Unfinished Responses stream");
+            if(result.contains("output")&&result["output"].is_array()){
+                int i=0;for(const auto& item:result["output"])items[i++]=item;
+            }
+            if(result.contains("usage")&&result["usage"].is_object()){
+                StreamEvent u{StreamEvent::EVT_USAGE_UPDATE,""};
+                u.usage.inputTokens=result["usage"].value("input_tokens",0);
+                u.usage.outputTokens=result["usage"].value("output_tokens",0);
+                callback(u);
+            }
+            for(const auto& pair:items){
+                const auto& item=pair.second;
+                if(item.value("type","")=="function_call"){
+                    if(item.value("status","completed")!="completed")
+                        throw APIError(APIErrorType::NETWORK_ERROR,0,"Incomplete Responses function call");
+                    tools[pair.first]={item.value("call_id",""),item.value("name",""),item.value("arguments","")};
+                }else if(!sawText && item.value("type","")=="message" && item.contains("content")){
+                    for(const auto& part:item["content"]){
+                        auto text=part.value("text",part.value("refusal",""));
+                        if(!text.empty()){delivered=true;callback(StreamEvent::text(text));}
+                    }
+                }
+            }
+            done=true;
+        }
+    }
 
     void receive(const StreamParser::SSEEvent& event) {
         if (done || event.data.empty()) return;
         if (event.data == "[DONE]") {
-            done = true;
+            if (!responses) done = true;
             return;
         }
         try {
             const auto chunk = nlohmann::json::parse(event.data);
             if (chunk.contains("error") && !chunk["error"].is_null()) throwStreamError(chunk["error"]);
             if (event.event == "error") throwStreamError(chunk);
+            if(responses){responseEvent(chunk);return;}
             if (chunk.contains("usage") && chunk["usage"].is_object()) {
                 StreamEvent usage{StreamEvent::EVT_USAGE_UPDATE, ""};
                 usage.usage.inputTokens = chunk["usage"].value("prompt_tokens", 0);
@@ -357,6 +459,12 @@ struct OpenAIResponse {
             call.toolInput = nlohmann::json::parse(tool.arguments, nullptr, false);
             if (tool.name.empty() || tool.id.empty() || !ids.insert(tool.id).second || !call.toolInput.is_object())
                 throw APIError(APIErrorType::NETWORK_ERROR, 0, "Incomplete OpenAI tool call");
+            if(responses && batch.empty()){
+                auto reasoning=nlohmann::json::array();
+                for(const auto& pair:items)if(pair.second.value("type","")=="reasoning" && pair.second.contains("encrypted_content"))
+                    reasoning.push_back(pair.second);
+                if(!reasoning.empty()) call.responseContext={{"model",model},{"endpoint",endpoint},{"items",reasoning}};
+            }
             batch.push_back(std::move(call));
         }
         delivered = true;
@@ -374,8 +482,14 @@ void OpenAICompatClient::streamChat(
 ) {
     std::string url = baseUrl_;
     // Ensure URL ends with /v1/chat/completions
+    if(url.empty())throw APIError(APIErrorType::INVALID_REQUEST,0,"Missing API endpoint");
     if (url.back() == '/') url.pop_back();
-    if (url.find("/v1/chat/completions") == std::string::npos) {
+    if(responses_){
+        if(url.size()<10 || url.substr(url.size()-10)!="/responses"){
+            if(url.size()<3 || url.substr(url.size()-3)!="/v1")url+="/v1";
+            url+="/responses";
+        }
+    }else if (url.find("/v1/chat/completions") == std::string::npos) {
         if (url.find("/v1") == std::string::npos) url += "/v1";
         url += "/chat/completions";
     }
@@ -390,7 +504,7 @@ void OpenAICompatClient::streamChat(
         std::string message = error.what();
         std::transform(message.begin(), message.end(), message.begin(),
             [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        return message.find("reasoning_effort") != std::string::npos ||
+        return message.find("reasoning.effort") != std::string::npos || message.find("reasoning_effort") != std::string::npos ||
                message.find("reasoning effort") != std::string::npos;
     };
 
@@ -403,6 +517,9 @@ void OpenAICompatClient::streamChat(
         try {
             withRetry([&]() {
                 OpenAIResponse response{callback, deliveredOutput};
+                response.responses=responses_;
+                response.model=model_;
+                response.endpoint=baseUrl_;
                 StreamParser parser([&](const StreamParser::SSEEvent& event) {
                     response.receive(event);
                 });

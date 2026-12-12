@@ -30,6 +30,7 @@ struct StreamEvent {
     std::string content;        // TEXT / THINKING / ERROR / RETRY (reason)
     std::string toolName;       // TOOL_USE
     std::string toolUseId;      // TOOL_USE
+    nlohmann::json responseContext;
     nlohmann::json toolInput;   // TOOL_USE
     std::string stopReason;     // STOP: "end_turn", "tool_use", "max_tokens"
     TokenUsage usage;           // USAGE_UPDATE

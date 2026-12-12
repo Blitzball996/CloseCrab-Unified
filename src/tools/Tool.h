@@ -112,6 +112,7 @@ struct ToolContext {
 
     // v2 extended context
     std::map<std::string, std::vector<std::string>> fileHistory;  // file -> list of operations
+    std::string verifiedCommand;
     std::string attribution;                                       // Who initiated this tool call
     std::vector<std::string> queryChain;                           // Chain of queries leading here
 };

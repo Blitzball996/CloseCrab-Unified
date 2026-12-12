@@ -12,7 +12,7 @@ class OpenAICompatClient : public APIClient {
 public:
     OpenAICompatClient(const std::string& apiKey,
                        const std::string& baseUrl,
-                       const std::string& model);
+                       const std::string& model, bool responses = false);
 
     void streamChat(
         const std::vector<Message>& messages,
@@ -39,6 +39,7 @@ private:
     // OpenAI-compatible APIs commonly expose function calling. Keep it enabled
     // by default so tools are available to non-Anthropic models as well.
     bool supportsTools_ = true;
+    bool responses_ = false;
 };
 
 } // namespace closecrab

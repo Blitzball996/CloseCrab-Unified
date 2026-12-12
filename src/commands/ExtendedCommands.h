@@ -986,8 +986,8 @@ public:
         auto* connection=dynamic_cast<SwitchableAPIClient*>(ctx.apiClient);
         if(!connection)return CommandResult::fail("Session does not support model switching");
         auto provider=config.getString("provider", "anthropic");
-        if(provider=="openai"||provider=="lmstudio"||provider=="siliconflow")
-            connection->replace(std::make_shared<OpenAICompatClient>(apiKey,baseUrl,args));
+        if(provider=="responses"||provider=="openai"||provider=="lmstudio"||provider=="siliconflow")
+            connection->replace(std::make_shared<OpenAICompatClient>(apiKey,baseUrl,args,provider=="responses"));
         else if(provider=="anthropic")
             connection->replace(std::make_shared<RemoteAPIClient>(apiKey,baseUrl,args));
         else return CommandResult::fail("Use /reload with a local model configuration to switch local models");

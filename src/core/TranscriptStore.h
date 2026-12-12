@@ -54,6 +54,9 @@ public:
         nlohmann::json m = msg.toApiJson();   // { role, content:[...] }
         m["text"] = msg.getText();            // flat mirror for cheap previews
         m["timestamp"] = msg.timestamp;
+        for (const auto& b:msg.content)
+            if (b.type==ContentBlockType::TOOL_USE && b.responseContext.is_object())
+                m["responseContext"][b.toolUseId]=b.responseContext;
         // Preserve system role: toApiJson() collapses non-user to "assistant",
         // but transcripts want to distinguish system/local-command lines.
         if (msg.role == MessageRole::SYSTEM) m["role"] = "system";
@@ -115,6 +118,10 @@ public:
                 bool hasBlockArray = m.contains("content") && m["content"].is_array();
                 if (hasBlockArray) {
                     Message msg = Message::fromApiJson(m);
+                    if (m.contains("responseContext"))
+                        for (auto& b:msg.content)
+                            if(b.type==ContentBlockType::TOOL_USE && m["responseContext"].contains(b.toolUseId))
+                                b.responseContext=m["responseContext"][b.toolUseId];
                     // fromApiJson() maps non-assistant to USER; fix up system rows.
                     if (role == "system") {
                         msg.role = MessageRole::SYSTEM;

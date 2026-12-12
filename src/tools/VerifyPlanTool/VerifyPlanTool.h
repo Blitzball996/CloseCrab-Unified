@@ -28,11 +28,15 @@ public:
     }
 
     ToolResult call(ToolContext& ctx, const nlohmann::json& input) override {
-        auto checks = input["checks"];
+        if (!input.contains("checks") || !input["checks"].is_array() || input["checks"].empty()) {
+            return ToolResult::fail("Provide at least one verification check.");
+        }
+        const auto& checks = input["checks"];
         int passed = 0, failed = 0;
         std::string report;
 
         for (const auto& check : checks) {
+            if (!check.is_object()) return ToolResult::fail("Expected a check object.");
             std::string type = check.value("type", "");
             std::string path = check.value("path", "");
             bool ok = false;
@@ -41,6 +45,7 @@ public:
             // Resolve relative paths
             fs::path fullPath = path.empty() ? fs::path() : fs::path(ctx.cwd) / path;
 
+            if (type != "command_succeeds" && path.empty()) return ToolResult::fail("Missing check path.");
             if (type == "file_exists") {
                 ok = fs::exists(fullPath);
                 detail = ok ? "exists" : "NOT FOUND";
@@ -49,7 +54,8 @@ public:
                 detail = ok ? "correctly absent" : "UNEXPECTEDLY EXISTS";
             } else if (type == "file_contains") {
                 std::string needle = check.value("content", "");
-                if (fs::exists(fullPath)) {
+                if (needle.empty()) return ToolResult::fail("Missing expected text.");
+                if (fs::is_regular_file(fullPath)) {
                     std::ifstream f(fullPath);
                     std::string content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
                     ok = content.find(needle) != std::string::npos;
@@ -61,9 +67,10 @@ public:
             } else if (type == "command_succeeds") {
                 std::string cmd = check.value("command", "");
                 if (!cmd.empty()) {
-                    int ret = std::system(cmd.c_str());
-                    ok = (ret == 0);
-                    detail = ok ? "exit code 0" : "exit code " + std::to_string(ret);
+                    // This tool is read-only. Only consume recorded foreground
+                    // results from the normal command approval and execution path.
+                    ok = ctx.verifiedCommand == cmd;
+                    detail = ok ? "verified exit code 0" : "Run this exact command with Bash first";
                 } else {
                     ok = false;
                     detail = "no command specified";
@@ -77,7 +84,7 @@ public:
         }
 
         std::string summary = std::to_string(passed) + "/" + std::to_string(passed + failed) + " checks passed\n\n" + report;
-        return failed == 0 ? ToolResult::ok(summary) : ToolResult::ok(summary);
+        return failed == 0 ? ToolResult::ok(summary) : ToolResult::fail(summary);
     }
 };
 

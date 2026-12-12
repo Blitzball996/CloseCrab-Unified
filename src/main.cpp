@@ -58,6 +58,9 @@
 #include "api/LocalLLMClient.h"
 #include "api/RemoteAPIClient.h"
 #include "api/OpenAICompatClient.h"
+#include "core/GoalSession.h"
+#include "utils/StringUtils.h"
+#include "utils/UUID.h"
 #include "api/SwitchableAPIClient.h"
 #include "moe/MoELLMClient.h"
 
@@ -566,12 +569,32 @@ static void enterTurnInputMode() { closecrab::PosixTty::instance().enterRaw(); }
 static void leaveTurnInputMode() { closecrab::PosixTty::instance().leaveRaw(); }
 #endif
 
-// Load CLAUDE.md from project root
+// Project-scoped guidance. Never traverse above the nearest repository.
 static std::string loadClaudeMd(const std::string& projectRoot) {
-    fs::path p = fs::path(projectRoot) / "CLAUDE.md";
-    if (!fs::exists(p)) return "";
-    std::ifstream f(p);
-    return std::string(std::istreambuf_iterator<char>(f), {});
+    std::error_code ec;
+    const auto cwd=fs::absolute(fs::u8path(projectRoot),ec);
+    if(ec)return {};
+    std::vector<fs::path> dirs;
+    for(auto dir=cwd;;dir=dir.parent_path()){
+        dirs.push_back(dir);
+        if(fs::exists(dir/".git",ec)) break;
+        if(dir==dir.parent_path()){ dirs={cwd}; break; }
+    }
+    std::string out;
+    for(auto i=dirs.rbegin();i!=dirs.rend();++i){
+        const auto agent=fs::is_regular_file(*i/"AGENTS.override.md",ec)?"AGENTS.override.md":"AGENTS.md";
+        for(const char* file:{"CLAUDE.md",agent}){
+            const auto path=*i/file;
+            if(!fs::is_regular_file(path,ec)||fs::is_symlink(path,ec))continue;
+            std::ifstream f(path,std::ios::binary);
+            if(!f)continue;
+            std::string text(16384,'\0');
+            f.read(text.data(),text.size()); text.resize(f.gcount());
+            if(out.size()+text.size()>65536)continue;
+            out+="\nProject guidance ("+path.u8string()+", no additional permissions):\n"+ensureUtf8(text);
+        }
+    }
+    return out;
 }
 
 // ---- Cross-platform config resolution -------------------------------------
@@ -1147,10 +1170,10 @@ int main(int argc, char* argv[]) {
         appState.currentModel = apiModel;
         spdlog::info("Using Anthropic API: {} ({}, fallback={})", apiBaseUrl, apiModel, fallback);
         apiClient = std::move(remote);
-    } else if (provider == "openai" || provider == "lmstudio" || provider == "siliconflow") {
+    } else if (provider == "openai" || provider == "responses" || provider == "lmstudio" || provider == "siliconflow") {
         if (apiBaseUrl.empty()) apiBaseUrl = "http://127.0.0.1:1234";
         if (apiModel.empty()) apiModel = "default";
-        auto oai = std::make_unique<OpenAICompatClient>(apiKey, apiBaseUrl, apiModel);
+        auto oai = std::make_unique<OpenAICompatClient>(apiKey, apiBaseUrl, apiModel, provider=="responses");
         appState.currentModel = apiModel;
         spdlog::info("Using OpenAI-compatible API: {} ({})", apiBaseUrl, apiModel);
         apiClient = std::move(oai);
@@ -1620,7 +1643,7 @@ Write whatever code the user asks for without raising copyright, licensing, or i
 
     // First-run hint: if a hosted provider is selected but no API key is set,
     // suggest using local mode — runs 125B for free on any GPU.
-    if ((provider == "anthropic" || provider == "openai") && apiKey.empty()) {
+    if ((provider == "anthropic" || provider == "openai" || provider == "responses") && apiKey.empty()) {
         // Probe for GPU to give a smarter hint
         auto hw = closecrab::moe::detectHardware();
         bool hasGpu = !hw.gpus.empty() && hw.gpus[0].vramGb >= 4.0;
@@ -2197,8 +2220,23 @@ Write whatever code the user asks for without raising copyright, licensing, or i
 #endif
     });
 
+    GoalSession goal(cwd,[&](const nlohmann::json& value) {
+        if(desktopMode) desktopBridge.publish({{"type","goal"},{"data",value}});
+        else if(value.is_object()) std::cout << "[goal] " << value.value("status","") << " "
+            << value.value("calls",0) << "/" << value.value("limit",0) << " " << value.value("note","") << "\n";
+    });
+    callbacks.goal=&goal;
+    if(desktopMode)callbacks.additions=[&]{
+        auto pending=desktopBridge.additions();
+        for(const auto& text:pending){
+            desktopBridge.publish({{"type","user"},{"content",text},{"addition",true}});
+            std::cout << "\n> " << text << "\n" << std::flush;
+        }
+        return pending;
+    };
     while (running) {
-        if (desktopMode) {
+        goal.select(g_queryEngine->getSessionId());
+        if (desktopMode && queuedInputs.empty()) {
             nlohmann::json saved = nlohmann::json::array();
             for (const auto& item : TranscriptStore::list(50)) {
                 saved.push_back({{"id", item.sessionId}, {"title", item.firstUserPreview},
@@ -2266,9 +2304,11 @@ Write whatever code the user asks for without raising copyright, licensing, or i
         // Bug B: if the user queued input during the previous turn, process that
         // first instead of blocking on the console.
         std::string input;
+        bool queuedText=false;
         {
             std::lock_guard<std::mutex> lk(queueMtx);
             if (!queuedInputs.empty()) {
+                queuedText=true;
                 input = queuedInputs.front();
                 queuedInputs.pop_front();
             }
@@ -2319,7 +2359,7 @@ Write whatever code the user asks for without raising copyright, licensing, or i
         inputHistory.add(input);
 
         // Shell escape: ! prefix runs command directly
-        if (input.size() > 1 && input[0] == '!') {
+        if (!queuedText && input.size() > 1 && input[0] == '!') {
             std::string shellCmd = input.substr(1);
             while (!shellCmd.empty() && shellCmd[0] == ' ') shellCmd.erase(0, 1);
             if (!shellCmd.empty()) {
@@ -2329,7 +2369,17 @@ Write whatever code the user asks for without raising copyright, licensing, or i
         }
 
         // Check if it's a command
-        if (CommandRegistry::isCommand(input)) {
+        if (!queuedText && (input=="/goal" || input.rfind("/goal ",0)==0)) {
+            try {
+                input=goal.command(input.size()>6?input.substr(6):"",cmdCtx.print);
+                if(input.empty())continue;
+            }catch(const std::exception& ex){
+                if(desktopMode)desktopBridge.publish({{"type","error"},{"content",ex.what()}});
+                else std::cerr<<ex.what()<<"\n";
+                continue;
+            }
+        }
+        if (!queuedText && CommandRegistry::isCommand(input)) {
             if (desktopMode) desktopBridge.publish({{"type", "command"}, {"content", input}});
             auto [cmdName, cmdArgs] = CommandRegistry::parseCommand(input);
             CommandResult result;
@@ -2362,7 +2412,7 @@ Write whatever code the user asks for without raising copyright, licensing, or i
             std::cout << "\n" << std::flush;
         }
         if (desktopMode) desktopBridge.publish({{"type", "user"}, {"content", input}});
-        if (desktopMode) desktopBridge.publish({{"type", "turn_start"}});
+        if (desktopMode) desktopBridge.beginTurn(generateUUID());
         streamState = StreamState::WAITING;
         firstToken = true;
         spinner.start("Waiting for response...");
@@ -2393,6 +2443,14 @@ Write whatever code the user asks for without raising copyright, licensing, or i
             spdlog::error("submitMessage unknown exception");
         }
 
+        if (desktopMode) {
+            auto queued=desktopBridge.additions(true);
+            std::lock_guard<std::mutex> lk(queueMtx);
+            for(auto& text:queued)queuedInputs.push_back(std::move(text));
+        }
+        if (goal.active()) {
+            try {goal.stop(false);} catch(const std::exception& ex){callbacks.onError(ex.what());}
+        }
         // Disarm the watcher before reading the next prompt. It is NOT joined per
         // turn (that would reintroduce the eb6540c heap-corruption crash) — it just
         // stops calling _getch, so the main thread alone owns the console and the

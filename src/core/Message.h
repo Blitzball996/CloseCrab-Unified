@@ -43,6 +43,7 @@ struct ContentBlock {
 
     // IMAGE
     std::string base64Data;
+    nlohmann::json responseContext;
     std::string mediaType;  // "image/png", "image/jpeg"
 };
 

@@ -1,4 +1,5 @@
 #include "QueryEngine.h"
+#include "GoalSession.h"
 #include "../mcp/MCPClient.h"
 #include "../config/Config.h"
 #include "../utils/UUID.h"
@@ -528,6 +529,7 @@ void QueryEngine::processToolUse(const StreamEvent& event, const QueryCallbacks&
     ToolContext ctx;
     if (sessionCwd_.empty()) sessionCwd_ = config_.cwd;
     ctx.cwd = sessionCwd_;
+    ctx.verifiedCommand = verifiedCommand_;
     ctx.messages = &messages_;
     ctx.appState = config_.appState;
     ctx.permissionEngine = config_.permissionEngine;
@@ -570,6 +572,10 @@ void QueryEngine::processToolUse(const StreamEvent& event, const QueryCallbacks&
     }
 
     result.elapsedSeconds = elapsed;
+    if (!tool->isReadOnly()) verifiedCommand_.clear();
+    if (event.toolName == "Bash" && result.success && result.data.is_object() &&
+        result.data.value("exitCode",-1) == 0) verifiedCommand_ = event.toolInput.value("command","");
+    if (callbacks.goal) callbacks.goal->tool(event.toolName,event.toolInput,result,tool->isReadOnly());
 
     { FILE* t = closecrab::traceOpen(); if(t){fprintf(t,"  pre-callback\n"); fflush(t); fclose(t);} }
     if (callbacks.onToolResult) callbacks.onToolResult(event.toolName, result);
@@ -687,7 +693,19 @@ void QueryEngine::submitMessage(const std::string& prompt, const QueryCallbacks&
         return false;
     };
 
+    verifiedCommand_.clear();
+    auto incorporate = [&] {
+        if (!callbacks.additions || interrupted_) return false;
+        auto pending = callbacks.additions();
+        for (const auto& text : pending) {
+            if (callbacks.goal) callbacks.goal->add(text);
+            messages_.push_back(Message::makeUser(text));
+        }
+        if (!pending.empty()) persistTranscriptDelta();
+        return !pending.empty();
+    };
     while (!interrupted_) {
+        if (turnCount >= config_.maxTurns && callbacks.goal && callbacks.goal->renew()) turnCount=0;
         if (turnCount >= config_.maxTurns) {
             if (callbacks.onError) callbacks.onError("Reached the limit of " +
                 std::to_string(config_.maxTurns) + " model turns. Send a message to continue.");
@@ -832,6 +850,10 @@ void QueryEngine::submitMessage(const std::string& prompt, const QueryCallbacks&
             }
         }
 
+        // Apply new constraints after compaction and before the next request.
+        incorporate();
+        if (interrupted_ || (callbacks.goal && !callbacks.goal->next())) break;
+        int64_t usageIn = 0, usageOut = 0;
         std::string accumulatedText;
         std::vector<StreamEvent> pendingToolCalls;
         bool gotStop = false;
@@ -855,6 +877,8 @@ void QueryEngine::submitMessage(const std::string& prompt, const QueryCallbacks&
             [&](const StreamEvent& event) {
                 if (interrupted_) return;
 
+                usageIn = (std::max)(usageIn, static_cast<int64_t>(event.usage.inputTokens));
+                usageOut = (std::max)(usageOut, static_cast<int64_t>(event.usage.outputTokens));
                 switch (event.type) {
                     case StreamEvent::EVT_TEXT:
                         accumulatedText += event.content;
@@ -1001,6 +1025,13 @@ void QueryEngine::submitMessage(const std::string& prompt, const QueryCallbacks&
                 config_.appState->totalAPIDuration.load() + elapsed);
         }
 
+        if (callbacks.goal && callbacks.goal->active()) {
+            if (!usageIn) {
+                usageIn = systemPrompt.size()/3+1;
+                for (const auto& msg: messages_) usageIn+=msg.toApiJson().dump(-1,' ',false,nlohmann::json::error_handler_t::replace).size()/3+1;
+            }
+            callbacks.goal->usage(usageIn + (usageOut ? usageOut : static_cast<int64_t>(accumulatedText.size()/3+1)));
+        }
         if (apiCallFailed) break; // Don't continue the turn loop on API failure
         // A turn completed successfully — the context is healthy again, so reset
         // the post-503 compaction circuit breaker.
@@ -1049,6 +1080,7 @@ void QueryEngine::submitMessage(const std::string& prompt, const QueryCallbacks&
                 block.toolName = tc.toolName;
                 block.toolUseId = tc.toolUseId;
                 block.toolInput = tc.toolInput;
+                block.responseContext = tc.responseContext;
                 assistantMsg.content.push_back(std::move(block));
             }
             messages_.push_back(std::move(assistantMsg));
@@ -1167,6 +1199,7 @@ void QueryEngine::submitMessage(const std::string& prompt, const QueryCallbacks&
                         readFileState_.insert_or_assign(key, std::move(state));
                     { FILE* tf = closecrab::traceOpen(); if(tf){fprintf(tf,"  got %s ok=%d\n", pr.event.toolName.c_str(), pr.result.success?1:0); fflush(tf); fclose(tf);} }
                     if (callbacks.onToolUse) callbacks.onToolUse(pr.event.toolName, pr.event.toolInput);
+                    if (callbacks.goal) callbacks.goal->tool(pr.event.toolName,pr.event.toolInput,pr.result,true);
                     if (callbacks.onToolResult) callbacks.onToolResult(pr.event.toolName, pr.result);
 
                     std::string safeContent = ensureUtf8(pr.result.success ? pr.result.content : pr.result.error);
@@ -1202,6 +1235,9 @@ void QueryEngine::submitMessage(const std::string& prompt, const QueryCallbacks&
                 batch.emplace_back(call.toolName, call.toolInput);
             if (shouldStopLoop(std::move(batch))) break;
 
+            if (std::any_of(pendingToolCalls.begin(),pendingToolCalls.end(),[](const auto& tc){
+                return tc.toolName=="ToolSearch" || tc.toolName=="EnterPlanMode" || tc.toolName=="ExitPlanMode";
+            })) modelConfig=buildModelConfig();
             // Remote API: continue the loop naturally
             continue;
         }
@@ -1343,10 +1379,19 @@ void QueryEngine::submitMessage(const std::string& prompt, const QueryCallbacks&
             }
         }
 
+        if (incorporate()) continue;
+        if (!interrupted_ && callbacks.goal && callbacks.goal->active()) {
+            auto instruction=callbacks.goal->evaluate();
+            if(!instruction.empty()){
+                messages_.push_back(Message::makeUser(instruction));
+                continue;
+            }
+        }
         // No tool calls — we're done
         break;
     }
 
+    if (callbacks.goal) callbacks.goal->stop(interrupted_);
     budgetTracker_.resetQueryBudget();
     // Bug C: flush any assistant/tool messages added during this turn to the
     // JSONL transcript (append-only, JackProAi sessionStorage behavior).

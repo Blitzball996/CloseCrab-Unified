@@ -426,14 +426,14 @@ public:
             auto key = api["api_key"].as<std::string>("");
             auto url = api["base_url"].as<std::string>("");
             auto model = api["model"].as<std::string>("");
-            if (provider != "local" && provider != "local-moe" && provider != "anthropic" && provider != "openai")
+            if (provider != "local" && provider != "local-moe" && provider != "anthropic" && provider != "openai" && provider != "responses")
                 return CommandResult::fail("Unsupported provider");
-            if ((provider == "anthropic" || provider == "openai") && (key.empty() || model.empty() || (url.rfind("https://",0)!=0 && url.rfind("http://",0)!=0)))
+            if ((provider == "anthropic" || provider == "openai" || provider == "responses") && (key.empty() || model.empty() || (url.rfind("https://",0)!=0 && url.rfind("http://",0)!=0)))
                 return CommandResult::fail("API key, HTTP URL and model are required");
             std::unique_ptr<LLMEngine> nextEngine;
             std::unique_ptr<APIClient> next;
             if (provider == "anthropic") next = std::make_unique<RemoteAPIClient>(key,url,model);
-            else if (provider == "openai") next = std::make_unique<OpenAICompatClient>(key,url,model);
+            else if (provider == "openai" || provider == "responses") next = std::make_unique<OpenAICompatClient>(key,url,model,provider=="responses");
             else if (provider == "local") {
                 auto modelPath=api["model_path"].as<std::string>(document["llm"]["model_path"].as<std::string>(""));
                 if(modelPath.empty()) return CommandResult::fail("Local model path is required (api.model_path or llm.model_path)");

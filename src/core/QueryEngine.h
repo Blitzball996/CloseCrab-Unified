@@ -49,6 +49,7 @@ struct QueryEngineConfig {
 };
 
 // Callbacks for UI integration
+class GoalSession;
 struct QueryCallbacks {
     std::function<void(const std::string&)> onText;
     std::function<void(const std::string&)> onThinking;
@@ -62,6 +63,8 @@ struct QueryCallbacks {
     // of a frozen spinner. attempt/maxAttempts are 1-based; reason is short.
     // Kept last so existing positional brace-initializers stay valid.
     std::function<void(int attempt, int maxAttempts, int delayMs, const std::string& reason)> onRetry;
+    GoalSession* goal = nullptr;
+    std::function<std::vector<std::string>()> additions;
 };
 
 class QueryEngine {
@@ -156,6 +159,7 @@ private:
     // Session-mutable cwd (§10: bash `cd` persistence via pwd -P writeback).
     // Lazily initialized to config_.cwd on first tool call.
     std::string sessionCwd_;
+    std::string verifiedCommand_;
 
     // JSONL transcript append (Bug C, JackProAi sessionStorage model): index of
     // the next message not yet written to the .jsonl. persistTranscriptDelta()

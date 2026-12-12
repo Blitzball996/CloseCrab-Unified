@@ -54,6 +54,26 @@ public:
     void publish(nlohmann::json event) noexcept { if(!server_)return; try { std::lock_guard<std::mutex> g(mutex_); publishLocked(std::move(event)); } catch(...){} }
     void ready(const std::string& session,const std::string& model,const std::string& cwd) { if(!server_)return; std::lock_guard<std::mutex> g(mutex_); ready_=true; publishLocked({{"type","ready"},{"sessionId",session},{"model",model},{"cwd",cwd}}); }
     bool takeInput(std::string& input) { std::lock_guard<std::mutex> g(mutex_); ready_=false; if(!pendingInput_)return false; input=std::move(*pendingInput_); pendingInput_.reset(); return true; }
+    // Only the foreground turn can accept additions. Queue entries never wake
+    // the console while a command or approval is already in progress.
+    std::string beginTurn(const std::string& id) {
+        std::lock_guard<std::mutex> g(mutex_);
+        turn_ = id;
+        publishLocked({{"type","turn_start"},{"turnId",turn_}});
+        return turn_;
+    }
+    std::vector<std::string> additions(bool finish=false) {
+        std::lock_guard<std::mutex> g(mutex_);
+        if (finish) turn_.clear();
+        std::vector<std::string> out;
+        for (auto it=inbox_.begin(); it!=inbox_.end();) {
+            if (!finish && it->value("mode","")=="queue") { ++it; continue; }
+            out.push_back(it->at("content").get<std::string>());
+            publishLocked({{"type","addition_applied"},{"requestId",it->at("requestId")},{"mode",finish?"queue":"steer"}});
+            it=inbox_.erase(it);
+        }
+        return out;
+    }
     bool connected() { std::lock_guard<std::mutex> g(mutex_); return std::any_of(clients_.begin(),clients_.end(),[](const auto& c){return c.second;}); }
     Answer ask(const std::string& title,const std::vector<std::string>& options,bool custom) {
         std::unique_lock<std::mutex> serial(choiceMutex_);
@@ -88,17 +108,38 @@ private:
             const auto rid=m.value("requestId","");const auto value=m.value("content","");
             if(!ready_||pendingInput_||!choiceId_.empty()||value.empty()){ws.send(nlohmann::json{{"type","input_rejected"},{"requestId",rid}}.dump());return;}
             ready_=false;pendingInput_=value;ws.send(nlohmann::json{{"type","input_prepared"},{"requestId",rid}}.dump());
+        }else if(type=="addition"){
+            const auto id=m.value("requestId",""),mode=m.value("mode",""),value=m.value("content","");
+            bool ok=!turn_.empty() && m.value("turnId","")==turn_ && !id.empty() && id.size()<=96 &&
+                (mode=="steer"||mode=="queue") && !value.empty() && value.size()<=65536;
+            if(ok && std::find(receipts_.begin(),receipts_.end(),id)==receipts_.end()){
+                if(inbox_.size()>=16) ok=false;
+                else {
+                    receipts_.push_back(id);
+                    if(receipts_.size()>512) receipts_.pop_front();
+                    inbox_.push_back(m);
+                    publishLocked({{"type","addition_received"},{"mode",mode},{"turnId",turn_},{"requestId",id},{"content",value}});
+                }
+            }
+            ws.send(nlohmann::json{{"type",ok?"addition_accepted":"input_rejected"},{"requestId",id}}.dump());
         }else if(type=="answer"){
             int i=m.value("index",-2);auto value=m.value("text","");
             if(choiceId_.empty()||choiceAnswered_||m.value("requestId","")!=choiceId_)return;
             if(!((i>=0&&static_cast<size_t>(i)<choiceOptions_)||(i==-1&&choiceCustom_))||value.size()>65536)return;
             answer_={i,value};choiceAnswered_=true;cv_.notify_all();
-        }else if(type=="interrupt"){choiceCancelled_=true;cv_.notify_all();g.unlock();if(interrupt_)interrupt_();}
+        }else if(type=="interrupt"){
+            turn_.clear();
+            for(const auto& item:inbox_)publishLocked({{"type","addition_cancelled"},{"requestId",item.at("requestId")},{"content",item.at("content")}});
+            inbox_.clear();choiceCancelled_=true;cv_.notify_all();g.unlock();if(interrupt_)interrupt_();
+        }
     }
     inline static LocalDesktopBridge* active_=nullptr;
     std::unique_ptr<ix::WebSocketServer> server_;
     std::map<ix::WebSocket*,bool> clients_;
     std::mutex mutex_,choiceMutex_;std::condition_variable cv_;std::function<void()> interrupt_;
+    std::string turn_;
+    std::deque<std::string> receipts_;
+    std::deque<nlohmann::json> inbox_;
     std::string token_,choiceId_;std::optional<std::string> pendingInput_;
     std::deque<std::pair<uint64_t,std::string>> backlog_;
     size_t backlogBytes_=0,choiceOptions_=0;uint64_t sequence_=0,requestSequence_=0;

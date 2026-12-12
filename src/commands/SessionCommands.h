@@ -46,6 +46,8 @@ public:
             if (!mgr.deleteSession(id)) return CommandResult::fail("Cannot delete session database record");
             if (!std::filesystem::remove(path, ec) || ec)
                 return CommandResult::fail("Cannot delete session transcript");
+            std::filesystem::remove(TranscriptStore::dir()/(id+".goal.json"),ec);
+            if(ec)return CommandResult::fail("Could not remove goal state");
             ctx.print("Session permanently deleted: " + id + "\n");
             return CommandResult::ok();
         }
