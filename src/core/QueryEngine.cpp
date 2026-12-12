@@ -417,11 +417,19 @@ void QueryEngine::processToolUse(const StreamEvent& event, const QueryCallbacks&
         }
     }
 
+    auto startOperation = [&]() {
+        if (!callbacks.goal || callbacks.goal->beginOperation(event.toolName,event.toolUseId))return true;
+        auto denied=ToolResult::fail("Operation ID already seen or unresolved. Inspect the current state before continuing.");
+        messages_.push_back(Message::makeToolResult(event.toolUseId,nlohmann::json(denied.error),true));
+        if(callbacks.onToolResult)callbacks.onToolResult(event.toolName,denied);
+        return false;
+    };
     // MCP tool routing: a tool named "mcp__<server>__<tool>" is dispatched to
     // the matching MCP server instead of the local ToolRegistry. This is the
     // execution side of the dynamic MCP tool exposure in buildModelConfig().
     if (event.toolName.rfind("mcp__", 0) == 0) {
         if (callbacks.onToolUse) callbacks.onToolUse(event.toolName, event.toolInput);
+        if(!startOperation())return;
         std::string rest = event.toolName.substr(5);
         size_t sep = rest.find("__");
         ToolResult mcpResult;
@@ -452,6 +460,8 @@ void QueryEngine::processToolUse(const StreamEvent& event, const QueryCallbacks&
                 }
             }
         }
+        if(callbacks.goal)callbacks.goal->tool(event.toolName,event.toolInput,mcpResult,false);
+        verifiedCommand_.clear();
         if (callbacks.onToolResult) callbacks.onToolResult(event.toolName, mcpResult);
         std::string safe = ensureUtf8(mcpResult.success ? mcpResult.content : mcpResult.error);
         safe = budgetTracker_.applyToolResultBudget(safe);
@@ -551,6 +561,7 @@ void QueryEngine::processToolUse(const StreamEvent& event, const QueryCallbacks&
         };
     }
 
+    if((!tool->isReadOnly()||event.toolName=="Bash")&&!startOperation())return;
     auto start = std::chrono::steady_clock::now();
     ToolResult result;
     { FILE* t = closecrab::traceOpen(); if(t){fprintf(t,"  tool-call %s input=%zu\n", event.toolName.c_str(), event.toolInput.dump().size()); fflush(t); fclose(t);} }

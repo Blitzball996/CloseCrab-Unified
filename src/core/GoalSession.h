@@ -20,6 +20,33 @@ class GoalSession {
     int windowProgress_ = 0, lastProgress_ = 0;
     bool checking_ = false;
     std::string lastCommand_;
+    // Keep metadata in memory. A command result may only sign off the same
+    // project files. Limit the scan to explicitly requested outputs and
+    // source/test files actually seen by the goal.
+    std::set<Path> watched_;
+    Json lastStamp_;
+    Json stamp() const {
+        Json files=Json::array();
+        for(const auto& p:watched_){
+            std::error_code ec;
+            auto time=std::filesystem::last_write_time(p,ec);
+            if(ec){files.push_back(nullptr);continue;}
+            auto size=std::filesystem::file_size(p,ec);
+            files.push_back({time.time_since_epoch().count(),ec?0:size});
+        }
+        return files;
+    }
+    void watch(const std::string& s) {
+        if(s.empty()||watched_.size()>=2048)return;
+        auto file=std::filesystem::u8path(s);
+        auto root=std::filesystem::u8path(root_);
+        if(!file.is_absolute())file=root/file;
+        std::error_code ec;
+        file=std::filesystem::weakly_canonical(file,ec);
+        if(ec)return;
+        auto rel=file.lexically_relative(std::filesystem::weakly_canonical(root,ec));
+        if(!ec&&!rel.empty()&&*rel.begin()!="..")watched_.insert(file);
+    }
     Path path() const { return TranscriptStore::dir() / (id_ + ".goal.json"); }
     void save() {
         if (!state_.is_null()) {
@@ -44,7 +71,7 @@ class GoalSession {
     }
     bool check(Json& item) const {
         if (item["kind"]=="test")
-            return !lastCommand_.empty() && lastCommand_==item["value"].get<std::string>();
+            return !lastCommand_.empty() && lastCommand_==item["value"].get<std::string>() && lastStamp_==stamp();
         std::error_code ec;
         const auto base=std::filesystem::weakly_canonical(std::filesystem::u8path(root_),ec);
         if(ec)return false;
@@ -81,7 +108,7 @@ public:
     bool active() const { return state_.is_object() && state_.value("status","")=="active"; }
     void select(const std::string& id) {
         if(id==id_)return;
-        id_=id; state_=nullptr;
+        id_=id; state_=nullptr; watched_.clear(); lastCommand_.clear();
         if(!validId(id))return;
         std::ifstream f(path(),std::ios::binary);
         if(f){
@@ -107,11 +134,29 @@ public:
             std::filesystem::remove(path());
             state_=nullptr; save(); return {};
         }
+        if(args=="resolve"){
+            if(!state_.is_object()||!state_.contains("pending"))throw std::runtime_error("No interrupted operation.");
+            auto op=state_["pending"];op["result"]="user_checked";
+            state_["operations"].push_back(op);
+            state_.erase("pending");
+            state_["manual"]=true;
+            status("paused","Previous operation checked. Resume when ready.");
+            return {};
+        }
+        if(state_.is_object()&&state_.contains("pending"))
+            throw std::runtime_error("Check the interrupted operation first. Use /goal resolve after checking.");
         if(args=="resume"||args=="pause"||args=="accept"){
             if(state_.is_null())throw std::runtime_error("No goal to manage.");
             if(args=="pause"){if(state_["status"]!="complete")status("paused","Paused by user");return {};}
             if(args=="accept"){
                 if(state_["status"]!="review")throw std::runtime_error("Only pending manual review can be accepted.");
+                for(auto& c:state_["checks"]) {
+                    if(!check(c)){
+                        c["passed"]=false;
+                        status("blocked","Evidence changed or expired. Verify again.");
+                        return {};
+                    }
+                }
                 status("complete","Accepted by user");return {};
             }
             if(state_["status"]=="complete")throw std::runtime_error("Goal already complete.");
@@ -142,7 +187,8 @@ public:
             state_={{"id",id_},{"objective",objective},{"checks",clean},{"calls",0},{"limit",limit},{"tokens",0},
                     {"tokenBudget",budget},{"idle",0},{"revision",1},{"progress",0},{"history",Json::array()}};
         }
-        invalidate(); checking_=false; evidence_.clear();
+        invalidate(); checking_=false; evidence_.clear();watched_.clear();
+        for(const auto& c:state_["checks"])if(c["kind"]!="test")watch(c.value("path",""));
         windowProgress_=lastProgress_=state_.at("progress").get<int>();
         status("active","Working");
         return requirements();
@@ -169,11 +215,30 @@ public:
         state_["tokens"]=state_["tokens"].get<int64_t>()+tokens;
         save();
     }
+    // Checkpoint after approval, before dispatch. A crash leaves "pending"
+    // even if the external system already performed the operation.
+    bool beginOperation(const std::string& name,const std::string& requestId){
+        if(!active())return true;
+        if(state_.contains("pending"))return false;
+        if(!requestId.empty())for(const auto& op:state_["operations"])
+            if(op.value("requestId","")==requestId)return false;
+        invalidate();
+        state_["pending"]={{"tool",name},{"requestId",requestId},{"call",state_["calls"]}};
+        save();
+        return true;
+    }
     void tool(const std::string& name,const Json& input,const ToolResult& r,bool readOnly){
         if(!active())return;
+        if(state_.contains("pending")){
+            Json op=state_["pending"];
+            op["result"]=r.success?"ok":"failed";
+            state_["operations"].push_back(op);state_.erase("pending");
+        }
         if(!readOnly || name=="Bash")invalidate();
+        if(input.is_object()&&input.contains("file_path")&&input["file_path"].is_string())
+            watch(input["file_path"].get<std::string>());
         if(name=="Bash" && r.success && r.data.is_object() && r.data.value("exitCode",-1)==0)
-            lastCommand_=input.value("command","");
+            {lastCommand_=input.value("command","");lastStamp_=stamp();}
         if(r.success && evidence_.insert(std::hash<std::string>{}(name+input.dump()+r.content)).second)
             state_["progress"]=state_.at("progress").get<int>()+1;
         state_["lastTool"]=name;
