@@ -40,14 +40,17 @@ public:
 
     // === Idle Precomputation ===
 
-    void startPreloading(const std::string& cwd) {
-        if (preloading_.load()) return;
-        preloading_ = true;
+    bool startPreloading(const std::string& cwd) {
+        std::lock_guard<std::mutex> lock(preloadMutex_);
+        if (preloadThread_.joinable()) return false;
         cwd_ = cwd;
+        preloading_ = true;
         preloadThread_ = std::thread([this]() { runPreload(); });
+        return true;
     }
 
     void stopPreloading() {
+        std::lock_guard<std::mutex> lock(preloadMutex_);
         preloading_ = false;
         if (preloadThread_.joinable()) preloadThread_.join();
     }
@@ -175,6 +178,7 @@ private:
         return path;
     }
 
+    std::mutex preloadMutex_;
     std::atomic<bool> preloading_{false};
     std::string cwd_;
     std::thread preloadThread_;

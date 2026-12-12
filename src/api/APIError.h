@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 #include <chrono>
@@ -17,6 +19,7 @@ enum class APIErrorType {
     NETWORK_ERROR,      // Connection failed, timeout
     INVALID_REQUEST,    // 400
     CONTEXT_TOO_LONG,   // 413 or specific error message
+    INCOMPLETE_RESPONSE,
     UNKNOWN
 };
 
@@ -29,6 +32,7 @@ inline std::string apiErrorTypeName(APIErrorType t) {
         case APIErrorType::NETWORK_ERROR: return "NetworkError";
         case APIErrorType::INVALID_REQUEST: return "InvalidRequestError";
         case APIErrorType::CONTEXT_TOO_LONG: return "ContextTooLongError";
+        case APIErrorType::INCOMPLETE_RESPONSE: return "IncompleteResponse";
         default: return "UnknownError";
     }
 }
@@ -76,12 +80,23 @@ inline bool isRetryable(APIErrorType type) {
         || type == APIErrorType::NETWORK_ERROR;
 }
 
-// Retry helper: calls fn up to maxRetries times with exponential backoff
-// fn should return true on success, throw APIError on failure
+inline bool waitForRetry(int delayMs, const std::atomic<bool>* abortFlag) {
+    while (delayMs > 0) {
+        if (abortFlag && abortFlag->load()) return false;
+        const int step = (std::min)(delayMs, 100);
+        std::this_thread::sleep_for(std::chrono::milliseconds(step));
+        delayMs -= step;
+    }
+    return !abortFlag || !abortFlag->load();
+}
+
 template<typename Fn>
-void withRetry(Fn fn, int maxRetries = 5, std::function<bool()> canRetry = {}) {
+void withRetry(Fn fn, int maxRetries = 5, std::function<bool()> canRetry = {},
+               const std::atomic<bool>* abortFlag = nullptr,
+               std::function<void(int, int, int, APIErrorType)> onRetry = {}) {
     int attempt = 0;
     while (true) {
+        if (abortFlag && abortFlag->load()) return;
         try {
             fn();
             return; // Success
@@ -101,7 +116,8 @@ void withRetry(Fn fn, int maxRetries = 5, std::function<bool()> canRetry = {}) {
             delayMs = std::min(delayMs, 60000); // Cap at 60s
             spdlog::warn("{} (attempt {}/{}), retrying in {}ms...",
                          e.what(), attempt, maxRetries, delayMs);
-            std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
+            if (onRetry) onRetry(attempt, maxRetries, delayMs, e.type);
+            if (!waitForRetry(delayMs, abortFlag)) return;
         }
     }
 }

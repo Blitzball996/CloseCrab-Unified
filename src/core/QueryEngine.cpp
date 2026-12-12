@@ -3,6 +3,7 @@
 #include "../config/Config.h"
 #include "../utils/UUID.h"
 #include "../utils/StringUtils.h"
+#include "../utils/ShellQuoting.h"
 #include "../api/APIError.h"
 #include "../hooks/HookManager.h"
 #include "../tools/OutputPersistence.h"
@@ -18,6 +19,7 @@
 #include <filesystem>
 #include <chrono>
 #include <future>
+#include <deque>
 #include <mutex>
 #include <regex>
 #include <set>
@@ -635,30 +637,68 @@ void QueryEngine::submitMessage(const std::string& prompt, const QueryCallbacks&
     ModelConfig modelConfig = buildModelConfig();
     int turnCount = 0;
 
-    // Loop detection: track recent tool calls to detect repetitive behavior
-    struct ToolCallRecord {
-        std::string toolName;
-        std::string inputHash; // simplified hash of tool input
+    // The process changes into the application data directory at startup.
+    // Resolve relative paths before approval, history and parallel dispatch.
+    auto resolveSessionFile = [&](const std::string& tool, nlohmann::json& input) {
+        if (tool != "Read" && tool != "Write" && tool != "Edit") return;
+        auto file = input.find("file_path");
+        if (file == input.end() || !file->is_string() || file->empty()) return;
+        std::string value = file->get<std::string>();
+        if (value.empty()) return;
+#ifdef _WIN32
+        // Git Bash reports /g/project/file for G:\project\file.
+        if (value.front() == '/' && value.size() >= 3 && value[2] == '/') {
+            value = posixToWindowsPath(value);
+            *file = value;
+        }
+#endif
+        const auto path = utf8Path(value);
+        if (path.is_relative() && !path.has_root_name()) {
+            const auto& cwd = sessionCwd_.empty() ? config_.cwd : sessionCwd_;
+            *file = (utf8Path(cwd) / path).u8string();
+        }
     };
-    std::vector<ToolCallRecord> recentToolCalls;
-    int consecutiveRepeatCount = 0;
-    std::string lastAssistantText;
-    const int kRepeatWarnThreshold = 4;   // inject warning after 4 consecutive repeats
-    const int kRepeatBreakThreshold = 7;  // force break after 7 consecutive repeats
 
-    // Same-tool-name streak detection (catches "Read different files in a loop" pattern)
-    std::string lastToolNameSet;
-    int sameToolNameStreak = 0;
-    const int kSameToolWarnThreshold = 8;   // warn after 8 consecutive same-tool turns
-    const int kSameToolBreakThreshold = 15; // force break after 15 consecutive same-tool turns
+    // A chain of reads can legitimately be as long as the project. Compare
+    // complete inputs (including the tail of long paths), not progress prose,
+    // tool names alone or per-request IDs. Also catch short A/B and A/B/C cycles.
+    using ToolBatch = std::vector<std::pair<std::string, nlohmann::json>>;
+    std::deque<ToolBatch> recentBatches;
+    int repetitions[3] = {};
+    auto shouldStopLoop = [&](ToolBatch batch) {
+        int repeats = 0;
+        for (size_t i = 0; i < recentBatches.size(); ++i) {
+            repetitions[i] = batch == recentBatches[i] ? repetitions[i] + 1 : 0;
+            repeats = (std::max)(repeats, repetitions[i]);
+        }
+        recentBatches.push_front(std::move(batch));
+        if (recentBatches.size() > 3) recentBatches.pop_back();
+        if (repeats >= 7) {
+            spdlog::warn("Loop detected: {} repeated tool batches", repeats);
+            if (callbacks.onError) callbacks.onError(
+                "Stopped a repetitive loop of identical tool calls. Check the last result before continuing.");
+            return true;
+        }
+        if (repeats == 4) {
+            messages_.push_back(Message::makeUser(
+                "[SYSTEM WARNING] The same tool calls and arguments are repeating. "
+                "Check previous results, change approach and finish the original request."));
+        }
+        return false;
+    };
 
-    // Multi-turn loop: keep going while LLM requests tool use
-    while (turnCount < config_.maxTurns && !interrupted_) {
+    while (!interrupted_) {
+        if (turnCount >= config_.maxTurns) {
+            if (callbacks.onError) callbacks.onError("Reached the limit of " +
+                std::to_string(config_.maxTurns) + " model turns. Send a message to continue.");
+            break;
+        }
         turnCount++;
 
         // Budget check: stop if query token budget exceeded
         if (budgetTracker_.isQueryBudgetExceeded()) {
             spdlog::warn("Query token budget exceeded, stopping");
+            if (callbacks.onError) callbacks.onError("Query token budget reached. Send a message to continue.");
             break;
         }
 
@@ -799,11 +839,18 @@ void QueryEngine::submitMessage(const std::string& prompt, const QueryCallbacks&
 
         // Call API (with error handling for retryable failures)
         // Idle precomputation: preload files while waiting for API response
-        PredictiveEngine::getInstance().startPreloading(config_.cwd);
         auto start = std::chrono::steady_clock::now();
         bool apiCallFailed = false;
 
         try {
+        // Only the query that launched the shared preloader may join it.
+        // Release it on exceptions and early retries as well as normal returns.
+        struct PreloadScope {
+            bool started;
+            ~PreloadScope() {
+                if (started) PredictiveEngine::getInstance().stopPreloading();
+            }
+        } preload{PredictiveEngine::getInstance().startPreloading(config_.cwd)};
         config_.apiClient->streamChat(messages_, systemPrompt, modelConfig,
             [&](const StreamEvent& event) {
                 if (interrupted_) return;
@@ -820,6 +867,7 @@ void QueryEngine::submitMessage(const std::string& prompt, const QueryCallbacks&
 
                     case StreamEvent::EVT_TOOL_USE:
                         pendingToolCalls.push_back(event);
+                        resolveSessionFile(event.toolName, pendingToolCalls.back().toolInput);
                         break;
 
                     case StreamEvent::EVT_STOP:
@@ -923,8 +971,7 @@ void QueryEngine::submitMessage(const std::string& prompt, const QueryCallbacks&
                     if (callbacks.onError) callbacks.onError(
                         "API temporarily unavailable after retries. Your conversation is preserved — just send another message to continue.");
                 }
-            } else if (e.type == APIErrorType::AUTH_ERROR) {
-                // Auth error — can't recover
+            } else if (e.type == APIErrorType::AUTH_ERROR || e.type == APIErrorType::INCOMPLETE_RESPONSE) {
                 if (callbacks.onError) callbacks.onError(e.what());
             } else if (e.type == APIErrorType::INVALID_REQUEST) {
                 // 400 INVALID_REQUEST: the request body was structurally rejected
@@ -955,7 +1002,6 @@ void QueryEngine::submitMessage(const std::string& prompt, const QueryCallbacks&
         }
 
         if (apiCallFailed) break; // Don't continue the turn loop on API failure
-        PredictiveEngine::getInstance().stopPreloading();
         // A turn completed successfully — the context is healthy again, so reset
         // the post-503 compaction circuit breaker.
         consecutiveCompactionFailures_ = 0;
@@ -1067,9 +1113,9 @@ void QueryEngine::submitMessage(const std::string& prompt, const QueryCallbacks&
                 struct ParallelResult {
                     StreamEvent event;
                     ToolResult result;
+                    std::map<std::string, ToolContext::ReadState> reads;
                 };
                 std::vector<std::future<ParallelResult>> futures;
-                std::mutex messagesMutex;
 
                 for (const auto& tc : parallelCalls) {
                     if (interrupted_) break;
@@ -1091,7 +1137,10 @@ void QueryEngine::submitMessage(const std::string& prompt, const QueryCallbacks&
                         ctx.apiClient = config_.apiClient;
                         ctx.localMoE = config_.apiClient && config_.apiClient->getModelName().rfind("local-moe:", 0) == 0;
                         ctx.toolRegistry = config_.toolRegistry;
-                        ctx.readFileState = &readFileState_;
+                        // Each worker records only its own reads. Merge on the query
+                        // thread so simultaneous reads never mutate the same map.
+                        std::map<std::string, ToolContext::ReadState> reads;
+                        ctx.readFileState = &reads;
                         // No sessionCwd pointer in parallel mode — avoid concurrent
                         // writes to sessionCwd_ from multiple tool threads.
 
@@ -1104,7 +1153,7 @@ void QueryEngine::submitMessage(const std::string& prompt, const QueryCallbacks&
                             result = ToolResult::fail("Internal error (unknown exception)");
                         }
                         {FILE* tf2 = closecrab::traceOpen(); if(tf2){fprintf(tf2,"  parallel-done %s ok=%d\n", localEvent.toolName.c_str(), result.success?1:0); fflush(tf2); fclose(tf2);}}
-                        return {localEvent, result};
+                        return {std::move(localEvent), std::move(result), std::move(reads)};
                     }));
                 }
 
@@ -1114,6 +1163,8 @@ void QueryEngine::submitMessage(const std::string& prompt, const QueryCallbacks&
                     if (!f.valid()) continue;
                     { FILE* tf = closecrab::traceOpen(); if(tf){fprintf(tf,"  f.get()\n"); fflush(tf); fclose(tf);} }
                     auto pr = f.get();
+                    for (auto& [key, state] : pr.reads)
+                        readFileState_.insert_or_assign(key, std::move(state));
                     { FILE* tf = closecrab::traceOpen(); if(tf){fprintf(tf,"  got %s ok=%d\n", pr.event.toolName.c_str(), pr.result.success?1:0); fflush(tf); fclose(tf);} }
                     if (callbacks.onToolUse) callbacks.onToolUse(pr.event.toolName, pr.event.toolInput);
                     if (callbacks.onToolResult) callbacks.onToolResult(pr.event.toolName, pr.result);
@@ -1146,100 +1197,10 @@ void QueryEngine::submitMessage(const std::string& prompt, const QueryCallbacks&
                 }
             }
 
-            // --- Loop detection: check for repetitive tool calls ---
-            {
-                // Build a simple signature for this turn's tool calls
-                std::string turnSignature;
-                std::string turnToolNames;
-                for (const auto& tc : pendingToolCalls) {
-                    turnToolNames += tc.toolName + ";";
-                    turnSignature += tc.toolName + ":";
-                    // Use a short prefix of the input dump as a fingerprint
-                    std::string inputDump = tc.toolInput.dump();
-                    if (inputDump.size() > 128) inputDump = inputDump.substr(0, 128);
-                    turnSignature += inputDump + ";";
-                }
-
-                // Check if the assistant text is substantially similar to last turn
-                // (strip whitespace for comparison)
-                std::string trimmedText = accumulatedText;
-                trimmedText.erase(0, trimmedText.find_first_not_of(" \t\r\n"));
-                if (!trimmedText.empty()) {
-                    trimmedText.erase(trimmedText.find_last_not_of(" \t\r\n") + 1);
-                }
-
-                bool isRepeat = false;
-                if (!recentToolCalls.empty()) {
-                    // Check if same tool(s) called with same input as last turn
-                    std::string lastSig;
-                    std::string lastToolNames;
-                    for (const auto& r : recentToolCalls) {
-                        lastSig += r.toolName + ":" + r.inputHash + ";";
-                        lastToolNames += r.toolName + ";";
-                    }
-                    // Exact same tool call (same tool + same input)
-                    if (turnSignature == lastSig) {
-                        isRepeat = true;
-                    }
-                    // Same tool name(s) with similar assistant text (different files but same pattern)
-                    else if (turnToolNames == lastToolNames && !trimmedText.empty() && !lastAssistantText.empty()) {
-                        if (trimmedText == lastAssistantText ||
-                            (trimmedText.size() > 5 && lastAssistantText.size() > 5 &&
-                             trimmedText.find(lastAssistantText.substr(0, std::min<size_t>(lastAssistantText.size(), 20))) != std::string::npos)) {
-                            isRepeat = true;
-                        }
-                    }
-                }
-
-                // Update tracking state
-                recentToolCalls.clear();
-                for (const auto& tc : pendingToolCalls) {
-                    std::string inputDump = tc.toolInput.dump();
-                    if (inputDump.size() > 128) inputDump = inputDump.substr(0, 128);
-                    recentToolCalls.push_back({tc.toolName, inputDump});
-                }
-                lastAssistantText = trimmedText;
-
-                if (isRepeat) {
-                    consecutiveRepeatCount++;
-                } else {
-                    consecutiveRepeatCount = 0;
-                }
-
-                // Same-tool-name streak: catches "Read different files endlessly" pattern
-                if (turnToolNames == lastToolNameSet) {
-                    sameToolNameStreak++;
-                } else {
-                    sameToolNameStreak = 0;
-                }
-                lastToolNameSet = turnToolNames;
-
-                // Force break if too many repeats (either exact repeat or same-tool streak)
-                if (consecutiveRepeatCount >= kRepeatBreakThreshold ||
-                    sameToolNameStreak >= kSameToolBreakThreshold) {
-                    spdlog::warn("Loop detected: repeatCount={}, sameToolStreak={}, forcing stop",
-                                 consecutiveRepeatCount, sameToolNameStreak);
-                    if (callbacks.onText) {
-                        callbacks.onText("\n\n[System: Detected repetitive loop — stopping to avoid wasting tokens. "
-                                         "Please try a more specific request or break the task into smaller steps.]\n");
-                    }
-                    break;
-                }
-
-                // Inject warning to nudge the model out of the loop
-                if (consecutiveRepeatCount >= kRepeatWarnThreshold ||
-                    sameToolNameStreak >= kSameToolWarnThreshold) {
-                    spdlog::warn("Possible loop: repeatCount={}, sameToolStreak={}, injecting warning",
-                                 consecutiveRepeatCount, sameToolNameStreak);
-                    std::string warning =
-                        "[SYSTEM WARNING] You appear to be stuck in a repetitive loop — you have called the same tool(s) "
-                        "many times in a row. STOP repeating the same action. Instead: "
-                        "1) Summarize what you have gathered so far. "
-                        "2) Proceed to complete the user's original request with the information you already have. "
-                        "3) If you need more data, use a DIFFERENT approach (e.g., Glob to list files, then read only the ones you haven't read yet).";
-                    messages_.push_back(Message::makeUser(warning));
-                }
-            }
+            ToolBatch batch;
+            for (const auto& call : pendingToolCalls)
+                batch.emplace_back(call.toolName, call.toolInput);
+            if (shouldStopLoop(std::move(batch))) break;
 
             // Remote API: continue the loop naturally
             continue;
@@ -1348,6 +1309,7 @@ void QueryEngine::submitMessage(const std::string& prompt, const QueryCallbacks&
             if (foundTool && !toolName.empty()) {
                 toolName = normalizeToolName(toolName);
                 toolInput = normalizeToolInput(toolName, toolInput);
+                resolveSessionFile(toolName, toolInput);
                 toolUseId = "text_" + std::to_string(turnCount);
                 spdlog::info("Text-based tool call detected: {} with input: {}", toolName, toolInput.dump());
 
@@ -1376,47 +1338,7 @@ void QueryEngine::submitMessage(const std::string& prompt, const QueryCallbacks&
                 toolEvent.toolInput = toolInput;
                 processToolUse(toolEvent, callbacks);
 
-                // --- Loop detection for text-based tool calls ---
-                {
-                    std::string inputDump = toolInput.dump();
-                    if (inputDump.size() > 128) inputDump = inputDump.substr(0, 128);
-                    std::string turnSig = toolName + ":" + inputDump + ";";
-
-                    std::string lastSig;
-                    for (const auto& r : recentToolCalls) {
-                        lastSig += r.toolName + ":" + r.inputHash + ";";
-                    }
-
-                    bool isRepeat = (!recentToolCalls.empty() && turnSig == lastSig);
-
-                    recentToolCalls.clear();
-                    recentToolCalls.push_back({toolName, inputDump});
-
-                    if (isRepeat) {
-                        consecutiveRepeatCount++;
-                    } else {
-                        consecutiveRepeatCount = 0;
-                    }
-
-                    if (consecutiveRepeatCount >= kRepeatBreakThreshold) {
-                        spdlog::warn("Loop detected (text-based): {} consecutive repetitive tool calls, forcing stop", consecutiveRepeatCount);
-                        if (callbacks.onText) {
-                            callbacks.onText("\n\n[System: Detected repetitive loop — stopping to avoid wasting tokens. "
-                                             "Please try a more specific request or break the task into smaller steps.]\n");
-                        }
-                        break;
-                    }
-
-                    if (consecutiveRepeatCount >= kRepeatWarnThreshold) {
-                        spdlog::warn("Possible loop detected (text-based): {} consecutive similar tool calls", consecutiveRepeatCount);
-                        std::string warning =
-                            "[SYSTEM WARNING] You are stuck in a repetitive loop — you have called " + toolName +
-                            " " + std::to_string(consecutiveRepeatCount) + " times in a row. "
-                            "STOP repeating. Summarize what you have so far and complete the user's request.";
-                        messages_.push_back(Message::makeUser(warning));
-                    }
-                }
-
+                if (shouldStopLoop({{toolName, toolInput}})) break;
                 continue;
             }
         }

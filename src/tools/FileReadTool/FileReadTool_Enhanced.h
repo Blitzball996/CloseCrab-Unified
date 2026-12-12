@@ -96,13 +96,13 @@ public:
                 if (!similar.empty()) {
                     suggestion = "\nDid you mean: " + similar + "?";
               } else {
-                  std::string cwdSuggestion = suggestPathUnderCwd(fsPath, fs::current_path().string());
+                  std::string cwdSuggestion = suggestPathUnderCwd(fsPath, ctx.cwd);
                   if (!cwdSuggestion.empty()) {
                   suggestion = "\nDid you mean: " + cwdSuggestion + " (relative to cwd)?";
                   }
                 }
                 return ToolResult::fail("File not found: " + path + suggestion +
-                    "\nCurrent working directory: " + fs::current_path().string());
+                    "\nCurrent working directory: " + ctx.cwd);
             }
         }
 

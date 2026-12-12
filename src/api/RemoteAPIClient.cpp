@@ -7,6 +7,7 @@
 #include "../license/LicenseCore.h"
 #include "../utils/Trace.h"
 #include "../utils/UUID.h"
+#include "../utils/ProxyConfig.h"
 #include <curl/curl.h>
 #include <spdlog/spdlog.h>
 #include <algorithm>
@@ -522,6 +523,15 @@ struct CurlStreamCtx {
     int streamErrorStatus = 0;
     std::string streamErrorType;
     std::string streamErrorMessage;
+    bool messageStopped = false;
+
+    void checkStreamError() const {
+        if (streamErrorType.empty()) return;
+        const auto category = streamErrorType == "incomplete_stream"
+            ? closecrab::APIErrorType::NETWORK_ERROR : closecrab::classifyHttpStatus(streamErrorStatus);
+        throw closecrab::APIError(category, streamErrorStatus,
+            "Anthropic stream error (" + streamErrorType + "): " + streamErrorMessage);
+    }
 };
 
 // Captures `retry-after` / `retry-after-ms` from the response headers into a
@@ -583,7 +593,7 @@ static size_t curlStreamCallback(char* ptr, size_t size, size_t nmemb, void* use
 
         std::string chunk(ptr, totalSize);
         ctx->parser->feed(chunk);
-        if (ctx->streamErrorStatus != 0 || !ctx->streamErrorType.empty()) return 0;
+        if (ctx->messageStopped || !ctx->streamErrorType.empty()) return 0;
         // Cap raw response accumulation to prevent OOM on huge streams
         if (ctx->rawResponse.size() < 200000) {
             ctx->rawResponse += chunk;
@@ -611,12 +621,22 @@ void RemoteAPIClient::handleSSEEvent(
     std::string& currentToolName,
     std::string& currentToolId,
     std::string& currentToolJson,
+    bool& finished, bool& messageStopped,
     bool* streamedAnything,
     int* streamErrorStatus,
     std::string* streamErrorType,
     std::string* streamErrorMessage
 ) const {
-    if (event.data == "[DONE]") return;
+    if (event.data == "[DONE]") {
+        messageStopped = true;
+        finished = true;
+        return;
+    }
+    if (event.data.empty()) return;
+    auto invalidStream = [&](const char* message) {
+        if (streamErrorType) *streamErrorType = "incomplete_stream";
+        if (streamErrorMessage) *streamErrorMessage = message;
+    };
 
     try {
         auto j = nlohmann::json::parse(event.data);
@@ -629,6 +649,12 @@ void RemoteAPIClient::handleSSEEvent(
                 currentToolName = block.value("name", "");
                 currentToolId = block.value("id", "");
                 currentToolJson.clear();
+                if (currentToolName.empty() || currentToolId.empty()) {
+                    invalidStream("Missing tool name or ID");
+                    return;
+                }
+                if (block.contains("input") && !block["input"].empty())
+                    currentToolJson = block["input"].dump();
             } else if (blockType == "web_search_tool_result") {
                 // Server-side web search hits arrive whole in the start event.
                 // Strip the huge `encrypted_content` (JackProAi keeps only
@@ -678,10 +704,11 @@ void RemoteAPIClient::handleSSEEvent(
                 toolEvent.type = StreamEvent::EVT_TOOL_USE;
                 toolEvent.toolName = currentToolName;
                 toolEvent.toolUseId = currentToolId;
-                try {
-                    toolEvent.toolInput = nlohmann::json::parse(currentToolJson);
-                } catch (...) {
-                    toolEvent.toolInput = nlohmann::json::object();
+                toolEvent.toolInput = currentToolJson.empty() ? nlohmann::json::object()
+                    : nlohmann::json::parse(currentToolJson, nullptr, false);
+                if (!toolEvent.toolInput.is_object()) {
+                    invalidStream("Incomplete tool arguments");
+                    return;
                 }
                 callback(toolEvent);
                 if (streamedAnything) *streamedAnything = true;
@@ -689,10 +716,14 @@ void RemoteAPIClient::handleSSEEvent(
                 currentToolId.clear();
                 currentToolJson.clear();
             }
+        } else if (eventType == "message_stop") {
+            messageStopped = true;
+            finished = true;
         } else if (eventType == "message_delta") {
             auto delta = j.value("delta", nlohmann::json::object());
             std::string stopReason = delta.value("stop_reason", "");
             if (!stopReason.empty()) {
+                finished = true;
                 StreamEvent stop;
                 stop.type = StreamEvent::EVT_STOP;
                 stop.stopReason = stopReason;
@@ -716,6 +747,8 @@ void RemoteAPIClient::handleSSEEvent(
             if (streamErrorStatus) *streamErrorStatus = anthropicStreamErrorHttpStatus(errorType);
             if (streamErrorMessage) *streamErrorMessage = err.value("message", "Unknown API error");
         }
+    } catch (const nlohmann::json::exception&) {
+        invalidStream("Malformed Anthropic stream fragment");
     } catch (const std::exception& e) {
         spdlog::warn("Failed to parse SSE event: {}", e.what());
     } catch (...) {
@@ -728,22 +761,6 @@ void RemoteAPIClient::handleSSEEvent(
 
 } // namespace closecrab (close before CURL calls)
 
-// Resolve proxy URL: env vars > config.yaml
-// Priority: CLOSECRAB_PROXY > https_proxy > HTTPS_PROXY > http_proxy > HTTP_PROXY > config.yaml proxy
-static std::string resolveProxy() {
-    const char* envVars[] = {
-        "CLOSECRAB_PROXY", "https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY"
-    };
-    for (const char* var : envVars) {
-        const char* val = std::getenv(var);
-        if (val && val[0] != '\0') return val;
-    }
-    // Fallback: read from config.yaml
-    std::string cfgProxy = Config::getInstance().getString("proxy", "");
-    if (!cfgProxy.empty()) return cfgProxy;
-    return "";
-}
-
 // Free function: perform CURL SSE request (outside namespace to avoid macro issues)
 // Throws closecrab::APIError on retryable failures
 static void performCurlSSE(
@@ -753,7 +770,8 @@ static void performCurlSSE(
     CurlStreamCtx& curlCtx,
     const std::atomic<bool>* abortFlag = nullptr,
     bool want1M = false,
-    long* retryAfterMsOut = nullptr
+    long* retryAfterMsOut = nullptr,
+    bool forceDirect = false
 ) {
     CURL* curl = curl_easy_init();
     if (!curl) {
@@ -839,35 +857,8 @@ static void performCurlSSE(
         curl_easy_setopt(curl, CURLOPT_HEADERDATA, retryAfterMsOut);
     }
 
-    // Proxy support
-    // Escape hatch: CLOSECRAB_NO_PROXY=1 forces a DIRECT connection, ignoring any
-    // inherited https_proxy/http_proxy env vars (the common "browser works but app
-    // fails" case on macOS, where a dead local proxy is still exported in ~/.zshrc).
-    const char* noProxyEnv = std::getenv("CLOSECRAB_NO_PROXY");
-    bool forceNoProxy = noProxyEnv && (std::string(noProxyEnv) == "1" ||
-                                       std::string(noProxyEnv) == "true");
-    std::string proxy = forceNoProxy ? "" : resolveProxy();
-    if (forceNoProxy) {
-        curl_easy_setopt(curl, CURLOPT_PROXY, "");      // override env-inherited proxy
-        curl_easy_setopt(curl, CURLOPT_NOPROXY, "*");
-        static bool loggedNoProxy = false;
-        if (!loggedNoProxy) {
-            spdlog::info("CLOSECRAB_NO_PROXY set — forcing direct connection (ignoring proxy env vars)");
-            loggedNoProxy = true;
-        }
-    } else if (!proxy.empty()) {
-        curl_easy_setopt(curl, CURLOPT_PROXY, proxy.c_str());
-        // Log ONCE at info level. If the browser works but the app fails, a stale
-        // https_proxy/http_proxy env var pointing at a dead local proxy is the most
-        // common cause — surfacing it here makes that instantly diagnosable.
-        static bool loggedProxy = false;
-        if (!loggedProxy) {
-            spdlog::info("Using proxy for API requests: {} "
-                         "(from env var or config.yaml — set CLOSECRAB_NO_PROXY=1 "
-                         "or unset https_proxy/http_proxy if this is unexpected)", proxy);
-            loggedProxy = true;
-        }
-    }
+    const bool proxyConfigured = closecrab::applyProxyToCurl(curl, forceDirect);
+    if (proxyConfigured) spdlog::debug("Using proxy for API requests");
 
     // SSL
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
@@ -925,18 +916,20 @@ static void performCurlSSE(
     long httpCode = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
 
+    const bool retryDirect = proxyConfigured && closecrab::proxyFailedBeforeUpload(curl, res, httpCode);
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
+    if (abortFlag && abortFlag->load()) return;
 
-    if (!curlCtx.streamErrorType.empty()) {
-        const auto errorType = curlCtx.streamErrorType;
-        const auto message = curlCtx.streamErrorMessage;
-        const int status = curlCtx.streamErrorStatus;
-        throw closecrab::APIError(closecrab::classifyHttpStatus(status), status,
-            "Anthropic stream error (" + errorType + "): " + message);
+    if (retryDirect) {
+        spdlog::warn("Proxy connection failed before HTTP response; retrying this request directly");
+        performCurlSSE(url, bodyStr, apiKey, curlCtx, abortFlag, want1M,
+                       retryAfterMsOut, true);
+        return;
     }
 
-    if (res != CURLE_OK) {
+    curlCtx.checkStreamError();
+    if (res != CURLE_OK && !(res == CURLE_WRITE_ERROR && curlCtx.messageStopped)) {
         std::string errMsg = std::string(curl_easy_strerror(res));
         throw closecrab::APIError(closecrab::APIErrorType::NETWORK_ERROR,
                                    static_cast<int>(httpCode), errMsg);
@@ -1321,9 +1314,12 @@ void RemoteAPIClient::streamChat(
             // the user sees the answer twice. The real client does not restart a
             // stream that has already produced output; neither do we.
             bool streamedAnything = false;
+            bool finished = false;
             CurlStreamCtx curlCtx{nullptr, "", {}, 0};
             StreamParser parser([&](const StreamParser::SSEEvent& event) {
+                if (curlCtx.messageStopped || !curlCtx.streamErrorType.empty()) return;
                 handleSSEEvent(event, callback, currentToolName, currentToolId, currentToolJson,
+                               finished, curlCtx.messageStopped,
                                &streamedAnything, &curlCtx.streamErrorStatus,
                                &curlCtx.streamErrorType, &curlCtx.streamErrorMessage);
             });
@@ -1337,22 +1333,23 @@ void RemoteAPIClient::streamChat(
             try {
                 performCurlSSE(url, bodyStr, apiKey_, curlCtx, config.abortFlag,
                                wants1MContext(activeModel), &retryAfterMs);
+                if (config.abortFlag && config.abortFlag->load()) return;
+                parser.finish();
+                curlCtx.checkStreamError();
+                if (!finished || !currentToolName.empty() || !streamedAnything)
+                    throw APIError(APIErrorType::NETWORK_ERROR, 0, "Incomplete Anthropic response stream");
             } catch (const APIError&) {
                 lastRetryAfterMs = retryAfterMs;
                 // Partial output already shown → surface the failure now rather
                 // than replaying the turn. Without this, every retry after a
                 // mid-stream drop appends a second copy of the same answer.
-                if (streamedAnything) {
-                    partialOutputDelivered = true;
-                    parser.finish();
-                }
+                partialOutputDelivered = streamedAnything;
                 throw;
             }
             {
                 FILE* trace = closecrab::traceOpen();
                 if (trace) { fprintf(trace, "[%d] post-curl OK\n", attempt); fclose(trace); }
             }
-            parser.finish();
             return; // Success
         } catch (const APIError& e) {
             // Esc/abort: if the user interrupted, the curl abort surfaces as a
@@ -1418,7 +1415,10 @@ void RemoteAPIClient::streamChat(
 
             if (!isRetryable(e.type)) throw;
 
-            consecutive503++;
+            // A broken connection or rate limit says nothing about model
+            // availability. Only consecutive overload responses justify a switch.
+            if (e.httpStatus == 503 || e.httpStatus == 529) ++consecutive503;
+            else consecutive503 = 0;
 
             // JackProAi strategy: after 3 consecutive 503/529, switch to fallback
             // model (not throw). This keeps the request alive. Only throw after
@@ -1526,7 +1526,7 @@ void RemoteAPIClient::streamChat(
                     ? "service busy" : "network error";
                 callback(retryEvent);
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
+            if (!waitForRetry(delayMs, config.abortFlag)) return;
         }
     }
 }
@@ -1569,11 +1569,7 @@ std::vector<std::string> RemoteAPIClient::listModels() const {
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 10L);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    // Inherit proxy if set
-    const char* proxyEnv = std::getenv("CLOSECRAB_PROXY");
-    if (!proxyEnv) proxyEnv = std::getenv("HTTPS_PROXY");
-    if (!proxyEnv) proxyEnv = std::getenv("https_proxy");
-    if (proxyEnv && *proxyEnv) curl_easy_setopt(curl, CURLOPT_PROXY, proxyEnv);
+    closecrab::applyProxyToCurl(curl);
 
     CURLcode res = curl_easy_perform(curl);
     long httpCode = 0;

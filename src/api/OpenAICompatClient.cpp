@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cctype>
 #include <map>
+#include <exception>
+#include <set>
 #include <vector>
 #include <curl/curl.h>
 #include <spdlog/spdlog.h>
@@ -161,8 +163,8 @@ nlohmann::json OpenAICompatClient::buildRequestBody(
 
 struct OAIStreamCtx {
     closecrab::StreamParser* parser;
-    bool failed = false;       // set if a C++ exception escaped the parse/callback chain
-    std::string errorMsg;      // captured exception text for the post-perform throw
+    const bool& done;
+    std::exception_ptr failure;
     std::string responseBody;  // retained for actionable HTTP errors
 };
 
@@ -184,13 +186,10 @@ static size_t oaiCurlCallback(char* ptr, size_t size, size_t nmemb, void* userda
             ctx->responseBody.append(ptr, n < remaining ? n : remaining);
         }
         ctx->parser->feed(std::string(ptr, n));
-    } catch (const std::exception& e) {
-        ctx->failed = true;
-        ctx->errorMsg = e.what();
-        return 0;  // != n → curl stops with CURLE_WRITE_ERROR
+        // Some gateways send [DONE] but keep the HTTP response open.
+        if (ctx->done) return 0;
     } catch (...) {
-        ctx->failed = true;
-        ctx->errorMsg = "unknown exception in stream callback";
+        ctx->failure = std::current_exception();
         return 0;
     }
     return n;
@@ -201,7 +200,8 @@ static void performOAICurl(
     const std::string& bodyStr,
     const std::string& apiKey,
     OAIStreamCtx& curlCtx,
-    const std::atomic<bool>* abortFlag
+    const std::atomic<bool>* abortFlag,
+    bool forceDirect = false
 ) {
     CURL* curl = curl_easy_init();
     if (!curl) {
@@ -231,26 +231,26 @@ static void performOAICurl(
             });
         curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
     }
-    closecrab::applyProxyToCurl(curl);   // honor proxy / CLOSECRAB_NO_PROXY (墙内可达性)
+    const bool proxyConfigured = closecrab::applyProxyToCurl(curl, forceDirect);
 
     CURLcode res = curl_easy_perform(curl);
     long httpCode = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
 
+    const bool retryDirect = proxyConfigured && closecrab::proxyFailedBeforeUpload(curl, res, httpCode);
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
     if (abortFlag && abortFlag->load()) return;
 
-    // A C++ exception was caught inside the write callback (and converted to a
-    // CURLE_WRITE_ERROR abort). Surface the REAL cause, not curl's generic
-    // "write error", so retry/logging see what actually happened.
-    if (curlCtx.failed) {
-        throw closecrab::APIError(closecrab::APIErrorType::UNKNOWN,
-                                   static_cast<int>(httpCode),
-                                   "Stream callback error: " + curlCtx.errorMsg);
+    if (retryDirect) {
+        spdlog::warn("Proxy connection failed before HTTP response; retrying this request directly");
+        performOAICurl(url, bodyStr, apiKey, curlCtx, abortFlag, true);
+        return;
     }
 
-    if (res != CURLE_OK) {
+    if (curlCtx.failure) std::rethrow_exception(curlCtx.failure);
+
+    if (res != CURLE_OK && !(res == CURLE_WRITE_ERROR && curlCtx.done)) {
         throw closecrab::APIError(closecrab::APIErrorType::NETWORK_ERROR,
                                    static_cast<int>(httpCode),
                                    std::string(curl_easy_strerror(res)));
@@ -266,6 +266,106 @@ static void performOAICurl(
 
 namespace closecrab { // reopen
 
+namespace {
+void throwStreamError(const nlohmann::json& error) {
+    const auto code = error.is_object() ? error.value("code", nlohmann::json()) : nlohmann::json();
+    const std::string type = error.is_object() && error.contains("type") && error["type"].is_string()
+        ? error["type"].get<std::string>() : "";
+    const std::string name = code.is_string() ? code.get<std::string>() : type;
+    int status = code.is_number_integer() ? code.get<int>() : 0;
+    if (name == "server_error" || type == "server_error") status = 500;
+    else if (name == "rate_limit_exceeded" || type == "rate_limit_error") status = 429;
+    else if (name == "overloaded_error") status = 529;
+    else if (name == "invalid_api_key") status = 401;
+    else if (name == "invalid_request_error" || type == "invalid_request_error") status = 400;
+    const std::string message = error.is_object() && error.contains("message") && error["message"].is_string()
+        ? error["message"].get<std::string>() : "OpenAI stream error";
+    throw APIError(classifyHttpStatus(status), status, message);
+}
+
+// State belongs to one HTTP attempt. Only validated, complete batches reach the
+// tool dispatcher, even if a later fragment in a parallel batch is malformed.
+struct OpenAIResponse {
+    StreamCallback& callback;
+    bool& delivered;
+    struct ToolCall {
+        std::string id;
+        std::string name;
+        std::string arguments;
+    };
+    std::map<int, ToolCall> tools;
+    std::string reason;
+    bool done = false;
+
+    void receive(const StreamParser::SSEEvent& event) {
+        if (done || event.data.empty()) return;
+        if (event.data == "[DONE]") {
+            done = true;
+            return;
+        }
+        try {
+            const auto chunk = nlohmann::json::parse(event.data);
+            if (chunk.contains("error") && !chunk["error"].is_null()) throwStreamError(chunk["error"]);
+            if (event.event == "error") throwStreamError(chunk);
+            if (chunk.contains("usage") && chunk["usage"].is_object()) {
+                StreamEvent usage{StreamEvent::EVT_USAGE_UPDATE, ""};
+                usage.usage.inputTokens = chunk["usage"].value("prompt_tokens", 0);
+                usage.usage.outputTokens = chunk["usage"].value("completion_tokens", 0);
+                callback(usage);
+            }
+            if (!chunk.contains("choices") || chunk["choices"].empty()) return;
+            const auto& choice = chunk["choices"].at(0);
+            if (choice.contains("finish_reason") && choice["finish_reason"].is_string())
+                reason = choice["finish_reason"].get<std::string>();
+            if (!choice.contains("delta") || choice["delta"].is_null()) return;
+            const auto& delta = choice["delta"];
+            if (delta.contains("content") && delta["content"].is_string() && !delta["content"].empty()) {
+                delivered = true;
+                callback(StreamEvent::text(delta["content"].get<std::string>()));
+            }
+            if (!delta.contains("tool_calls") || delta["tool_calls"].is_null()) return;
+            for (const auto& fragment : delta["tool_calls"]) {
+                auto& tool = tools[fragment.value("index", 0)];
+                if (fragment.contains("id") && !fragment["id"].is_null())
+                    tool.id = fragment["id"].get<std::string>();
+                if (!fragment.contains("function")) continue;
+                const auto& fn = fragment["function"];
+                if (fn.contains("name") && !fn["name"].is_null()) tool.name += fn["name"].get<std::string>();
+                if (fn.contains("arguments") && !fn["arguments"].is_null())
+                    tool.arguments += fn["arguments"].get<std::string>();
+            }
+        } catch (const nlohmann::json::exception&) {
+            throw APIError(APIErrorType::NETWORK_ERROR, 0, "Malformed OpenAI stream fragment");
+        }
+    }
+
+    void finish() {
+        if (reason == "length" || reason == "content_filter")
+            throw APIError(APIErrorType::INCOMPLETE_RESPONSE, 200, "Generation stopped: " + reason);
+        if (!done && reason.empty())
+            throw APIError(APIErrorType::NETWORK_ERROR, 0, "OpenAI stream ended before the final event");
+        if (tools.empty() && (!delivered || reason == "tool_calls"))
+            throw APIError(APIErrorType::NETWORK_ERROR, 0, "OpenAI stream returned no usable response");
+
+        std::vector<StreamEvent> batch;
+        std::set<std::string> ids;
+        for (const auto& entry : tools) {
+            const auto& tool = entry.second;
+            StreamEvent call{StreamEvent::EVT_TOOL_USE, ""};
+            call.toolName = tool.name;
+            call.toolUseId = tool.id;
+            call.toolInput = nlohmann::json::parse(tool.arguments, nullptr, false);
+            if (tool.name.empty() || tool.id.empty() || !ids.insert(tool.id).second || !call.toolInput.is_object())
+                throw APIError(APIErrorType::NETWORK_ERROR, 0, "Incomplete OpenAI tool call");
+            batch.push_back(std::move(call));
+        }
+        delivered = true;
+        for (const auto& call : batch) callback(call);
+        callback(StreamEvent::stop(tools.empty() ? "end_turn" : "tool_use"));
+    }
+};
+} // namespace
+
 void OpenAICompatClient::streamChat(
     const std::vector<Message>& messages,
     const std::string& systemPrompt,
@@ -280,11 +380,6 @@ void OpenAICompatClient::streamChat(
         url += "/chat/completions";
     }
 
-    struct ToolCallState {
-        std::string id;
-        std::string name;
-        std::string arguments;
-    };
     const bool codexUltra = config.effort == "ultra";
     const std::vector<std::string> effortCandidates = codexUltra
         ? std::vector<std::string>{"max", "xhigh", "high", "medium"}
@@ -304,88 +399,26 @@ void OpenAICompatClient::streamChat(
         if (codexUltra) attemptConfig.effort = effortCandidates[candidateIndex];
         auto body = buildRequestBody(messages, systemPrompt, attemptConfig);
         const std::string bodyStr = body.dump();
-        std::map<int, ToolCallState> toolCalls;
         bool deliveredOutput = false;
-
-        auto handleEvent = [&](const StreamParser::SSEEvent& event) {
-            if (event.data == "[DONE]") {
-                StreamEvent stop;
-                stop.type = StreamEvent::EVT_STOP;
-                stop.stopReason = toolCalls.empty() ? "end_turn" : "tool_use";
-
-                for (const auto& [index, state] : toolCalls) {
-                    if (state.name.empty()) continue;
-                    StreamEvent toolEvent;
-                    toolEvent.type = StreamEvent::EVT_TOOL_USE;
-                    toolEvent.toolName = state.name;
-                    toolEvent.toolUseId = state.id;
-                    try {
-                        toolEvent.toolInput = nlohmann::json::parse(state.arguments);
-                    } catch (...) {
-                        toolEvent.toolInput = nlohmann::json::object();
-                    }
-                    deliveredOutput = true;
-                    callback(toolEvent);
-                }
-                toolCalls.clear();
-
-                deliveredOutput = true;
-                callback(stop);
-                return;
-            }
-
-            try {
-                auto j = nlohmann::json::parse(event.data);
-                if (!j.contains("choices") || j["choices"].empty()) return;
-
-                auto& choice = j["choices"][0];
-                auto delta = choice.value("delta", nlohmann::json::object());
-
-                if (delta.contains("content") && !delta["content"].is_null()) {
-                    std::string text = delta["content"].get<std::string>();
-                    if (!text.empty()) {
-                        deliveredOutput = true;
-                        callback({StreamEvent::EVT_TEXT, text});
-                    }
-                }
-
-                if (delta.contains("tool_calls") && delta["tool_calls"].is_array()) {
-                    for (const auto& tc : delta["tool_calls"]) {
-                        const int index = tc.value("index", 0);
-                        auto& state = toolCalls[index];
-                        if (tc.contains("id")) state.id = tc["id"].get<std::string>();
-                        if (tc.contains("function")) {
-                            if (tc["function"].contains("name"))
-                                state.name += tc["function"]["name"].get<std::string>();
-                            if (tc["function"].contains("arguments"))
-                                state.arguments += tc["function"]["arguments"].get<std::string>();
-                        }
-                    }
-                }
-
-                if (j.contains("usage")) {
-                    StreamEvent usageEvent;
-                    usageEvent.type = StreamEvent::EVT_USAGE_UPDATE;
-                    usageEvent.usage.inputTokens = j["usage"].value("prompt_tokens", 0);
-                    usageEvent.usage.outputTokens = j["usage"].value("completion_tokens", 0);
-                    callback(usageEvent);
-                }
-            } catch (const std::exception& e) {
-                spdlog::warn("Failed to parse OpenAI SSE: {}", e.what());
-            }
-        };
-
-        StreamParser parser(handleEvent);
-        OAIStreamCtx curlCtx{&parser};
-
         try {
             withRetry([&]() {
-                toolCalls.clear();
-                parser = StreamParser(handleEvent);
-                curlCtx = OAIStreamCtx{&parser};
+                OpenAIResponse response{callback, deliveredOutput};
+                StreamParser parser([&](const StreamParser::SSEEvent& event) {
+                    response.receive(event);
+                });
+                OAIStreamCtx curlCtx{&parser, response.done};
                 performOAICurl(url, bodyStr, apiKey_, curlCtx, config.abortFlag);
-            }, 3, [&]() { return !deliveredOutput; });
-            parser.finish();
+                if (config.abortFlag && config.abortFlag->load()) return;
+                parser.finish();
+                response.finish();
+            }, 3, [&]() { return !deliveredOutput; }, config.abortFlag,
+            [&](int attempt, int maximum, int delayMs, APIErrorType type) {
+                StreamEvent retry{StreamEvent::EVT_RETRY, apiErrorTypeName(type)};
+                retry.retryAttempt = attempt;
+                retry.retryMax = maximum;
+                retry.retryDelayMs = delayMs;
+                callback(retry);
+            });
             return;
         } catch (const APIError& error) {
             if (!codexUltra || deliveredOutput || candidateIndex + 1 >= effortCandidates.size() ||

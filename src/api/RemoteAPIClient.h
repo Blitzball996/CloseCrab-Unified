@@ -55,7 +55,7 @@ private:
     // whose output is already on screen.
     void handleSSEEvent(const StreamParser::SSEEvent& event, StreamCallback& callback,
                         std::string& currentToolName, std::string& currentToolId,
-                        std::string& currentToolJson,
+                        std::string& currentToolJson, bool& finished, bool& messageStopped,
                         bool* streamedAnything = nullptr,
                         int* streamErrorStatus = nullptr,
                         std::string* streamErrorType = nullptr,
