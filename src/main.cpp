@@ -1806,7 +1806,17 @@ Write whatever code the user asks for without raising copyright, licensing, or i
         closecrab::MobileWebSocket::getInstance().sendToolUse(name, input.value("command", input.value("file_path", "")));
     };
     callbacks.onToolResult = [&spinner, &streamState, &desktopBridge, desktopMode](const std::string& name, const ToolResult& result) {
-        if (desktopMode) desktopBridge.publish({{"type", "tool_result"}, {"name", name}, {"success", result.success}, {"content", result.content}, {"data", result.data}, {"elapsed", result.elapsedSeconds}, {"error", result.error}});
+        if (desktopMode) {
+            auto data = result.data;
+            const auto& modification = result.contextModification;
+            if (result.success && result.hasContextModification && modification.is_object() &&
+                modification.value("action", "") == "add_image" && modification.contains("data") &&
+                modification["data"].is_string() && (!data.is_object() || !data.contains("base64"))) {
+                if (!data.is_object()) data = nlohmann::json::object();
+                data["image"] = {{"base64", modification["data"]}, {"media_type", modification.value("media_type", "image/png")}};
+            }
+            desktopBridge.publish({{"type", "tool_result"}, {"name", name}, {"success", result.success}, {"content", result.content}, {"data", std::move(data)}, {"elapsed", result.elapsedSeconds}, {"error", result.error}});
+        }
         spinner.stop();
         streamState = StreamState::WAITING;
         if (result.success) {
