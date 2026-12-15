@@ -936,26 +936,7 @@ static void performCurlSSE(
     }
 
     if (httpCode >= 400) {
-        auto errType = closecrab::classifyHttpStatus(httpCode);
-        std::string errBody = curlCtx.rawResponse.substr(0, 500);
-        spdlog::error("HTTP {} response body: {}", httpCode, errBody);
-
-        // Parse the actual error message from the proxy response.
-        // yikoulian.cc returns JSON like: {"error":{"message":"预扣费额失败, 用户剩余额度: ¥0.53, 需要预扣费额度: ¥3.82"}}
-        // Show the FULL message to the user, not just "HTTP 403".
-        std::string displayMsg = "HTTP " + std::to_string(httpCode);
-        try {
-            auto errJson = nlohmann::json::parse(errBody);
-            if (errJson.contains("error") && errJson["error"].contains("message")) {
-                displayMsg = errJson["error"]["message"].get<std::string>();
-            }
-        } catch (...) {
-            // Not JSON or no message field — use raw body if it has content
-            if (errBody.size() > 10 && errBody.size() < 300) {
-                displayMsg += ": " + errBody;
-            }
-        }
-        throw closecrab::APIError(errType, static_cast<int>(httpCode), displayMsg);
+        throw closecrab::decodeHttpError(static_cast<int>(httpCode), curlCtx.rawResponse);
     }
 }
 
@@ -980,6 +961,7 @@ static bool ensureToolResultPairing(nlohmann::json& messages) {
     static const std::string kInterrupted = "[Tool use interrupted]";
 
     bool repaired = false;
+    std::set<std::string> repairedIds;
     std::set<std::string> allSeenToolUseIds; // cross-message dup detection
     nlohmann::json result = nlohmann::json::array();
 
@@ -997,12 +979,12 @@ static bool ensureToolResultPairing(nlohmann::json& messages) {
             {
                 nlohmann::json stripped = nlohmann::json::array();
                 for (auto& b : msg["content"]) {
-                    if (b.value("type", "") == "tool_result") { repaired = true; continue; }
+                    if (b.value("type", "") == "tool_result") { repairedIds.insert(b.value("tool_use_id","")); repaired = true; continue; }
                     stripped.push_back(b);
                 }
                 if (repaired && stripped.empty())
                     stripped.push_back({{"type","text"},{"text","[Orphaned tool result removed]"}});
-                if (stripped.size() != msg["content"].size())
+                if (stripped != msg["content"])
                     msg["content"] = stripped;
             }
             result.push_back(msg);
@@ -1020,7 +1002,21 @@ static bool ensureToolResultPairing(nlohmann::json& messages) {
         for (auto& block : msg["content"]) {
             if (block.value("type", "") == "tool_use") {
                 std::string id = block.value("id", "");
-                if (!id.empty() && allSeenToolUseIds.count(id)) { repaired = true; continue; }
+                if (!id.empty() && localIds.count(id)) { repairedIds.insert(id); repaired = true; continue; }
+                if (!id.empty() && allSeenToolUseIds.count(id)) {
+                    // Some gateways reuse IDs across independent turns. Rename
+                    // both halves together, never discard the newer result.
+                    std::string alias = "recovered_" + std::to_string(i) + "_" + std::to_string(localIds.size());
+                    while (allSeenToolUseIds.count(alias)) alias += "_";
+                    if (i+1 < messages.size() && messages[i+1].value("role","") == "user") {
+                        for (auto& part : messages[i+1]["content"])
+                            if (part.value("type","") == "tool_result" && part.value("tool_use_id","") == id)
+                                part["tool_use_id"] = alias;
+                    }
+                    repairedIds.insert(id);
+                    block["id"] = id = alias;
+                    repaired = true;
+                }
                 if (!id.empty()) { allSeenToolUseIds.insert(id); localIds.insert(id); }
             }
             finalContent.push_back(block);
@@ -1029,12 +1025,12 @@ static bool ensureToolResultPairing(nlohmann::json& messages) {
             finalContent.push_back({{"type","text"},{"text",kInterrupted}});
             repaired = true;
         }
-        if (finalContent.size() != msg["content"].size()) {
+        if (finalContent != msg["content"]) {
             msg["content"] = finalContent; repaired = true;
         }
         result.push_back(msg);
 
-        if (localIds.empty()) continue; // no tool_use in this assistant turn
+        // Also validate results after assistant messages with no tool calls.
 
         // ---- Check next user message for matching tool_results ----
         std::set<std::string> existingResultIds;
@@ -1046,7 +1042,7 @@ static bool ensureToolResultPairing(nlohmann::json& messages) {
                 if (b.value("type","") == "tool_result") {
                     std::string trId = b.value("tool_use_id","");
                     if (!trId.empty()) {
-                        if (existingResultIds.count(trId)) hasDupResults = true;
+                        if (existingResultIds.count(trId)) { repairedIds.insert(trId); hasDupResults = true; }
                         existingResultIds.insert(trId);
                     }
                 }
@@ -1064,6 +1060,8 @@ static bool ensureToolResultPairing(nlohmann::json& messages) {
 
         repaired = true;
 
+        repairedIds.insert(missing.begin(), missing.end());
+        repairedIds.insert(orphaned.begin(), orphaned.end());
         // Build synthetic tool_result blocks for missing IDs
         nlohmann::json synths = nlohmann::json::array();
         for (const auto& id : missing)
@@ -1111,10 +1109,14 @@ static bool ensureToolResultPairing(nlohmann::json& messages) {
     }
 
     if (repaired) {
-        spdlog::warn("ensureToolResultPairing: repaired tool_use/tool_result mismatch "
-                     "({} -> {} messages). Check logs for root cause.",
-                     messages.size(), result.size());
-        messages = result;
+        // Repairs affect only this request. Repeated checks of the same
+        // incomplete historical batch must not flood the terminal.
+        static thread_local std::set<std::string> reported;
+        if (reported.size() >= 256) reported.clear();
+        bool fresh = false;
+        for (const auto& id : repairedIds) fresh |= reported.insert(id).second;
+        if (fresh) spdlog::warn("Tool history: repaired {} unmatched IDs for this request. No tools re-executed.", repairedIds.size());
+        messages = std::move(result);
     }
     return repaired;
 }
@@ -1413,7 +1415,8 @@ void RemoteAPIClient::streamChat(
                 continue;
             }
 
-            if (!isRetryable(e.type)) throw;
+            const bool reserved = e.type == APIErrorType::BALANCE_RESERVED;
+            if (!isRetryable(e.type) || (reserved && attempt > 2)) throw;
 
             // A broken connection or rate limit says nothing about model
             // availability. Only consecutive overload responses justify a switch.
@@ -1493,7 +1496,7 @@ void RemoteAPIClient::streamChat(
             // if a provider is down, waiting 30s instead of 8s does not help.
             double baseSec = (std::min)(0.5 * std::pow(2.0, attempt - 1), 8.0);
             double factor = 1.0 - (static_cast<double>(rand()) / RAND_MAX) * 0.25;
-            int delayMs = static_cast<int>(baseSec * factor * 1000.0);
+            int delayMs = reserved ? 2000 * attempt : static_cast<int>(baseSec * factor * 1000.0);
 
             // Prefer the server's own pacing hint when it is present and sane
             // (0..60s) — same rule the real client applies before falling back to
@@ -1513,16 +1516,16 @@ void RemoteAPIClient::streamChat(
             // problem", etc.) — without it the user only sees "Retrying..." and the
             // root cause (stale proxy env var, DNS, cert) is invisible.
             spdlog::warn("Retrying in {}ms (attempt {}/{}, model={}) — reason: {}",
-                         delayMs, attempt, MAX_RETRIES, activeModel, e.what());
+                         delayMs, attempt, reserved ? 2 : MAX_RETRIES, activeModel, e.what());
             // Surface to the UI so the spinner shows "retrying N/M" instead of
             // appearing frozen. e.statusCode 503 = provider unavailable.
             {
                 StreamEvent retryEvent;
                 retryEvent.type = StreamEvent::EVT_RETRY;
                 retryEvent.retryAttempt = attempt;
-                retryEvent.retryMax = MAX_RETRIES;
+                retryEvent.retryMax = reserved ? 2 : MAX_RETRIES;
                 retryEvent.retryDelayMs = delayMs;
-                retryEvent.content = (e.httpStatus == 503 || e.httpStatus == 504 || e.httpStatus == 529)
+                retryEvent.content = reserved ? "BALANCE_RESERVED" : (e.httpStatus == 503 || e.httpStatus == 504 || e.httpStatus == 529)
                     ? "service busy" : "network error";
                 callback(retryEvent);
             }

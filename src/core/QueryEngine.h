@@ -117,7 +117,16 @@ public:
     void setApiClient(APIClient* client) { config_.apiClient = client; }
 
     // Manual compaction
-    bool compactHistory() { return compactor_.forceCompact(messages_, config_.apiClient); }
+    bool compactHistory() {
+        persistTranscriptDelta();
+        bool changed = compactor_.forceCompact(messages_, config_.apiClient);
+        if (changed) {
+            lastPersistedIndex_ = messages_.size();
+            lastKnownInputTokens_ = 0;
+            lastKnownTokensAtMessageIndex_ = 0;
+        }
+        return changed;
+    }
     CompactMetadata getLastCompactMetadata() const;
 
     // Budget management
@@ -171,13 +180,7 @@ private:
     int64_t lastKnownInputTokens_ = 0;
     int lastKnownTokensAtMessageIndex_ = 0;
 
-    // Circuit breaker for post-503 compaction (JackProAi
-    // MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES). Once compaction stops freeing any
-    // context N times in a row, the context is irrecoverable by trimming and
-    // hammering it on every failed turn just wastes API calls — so we stop.
-    // Reset to 0 whenever a turn succeeds.
-    int consecutiveCompactionFailures_ = 0;
-    static constexpr int MAX_COMPACTION_FAILURES = 3;
+
 
     // Cached system prompt (rebuilt only when needed)
     mutable std::string cachedSystemPrompt_;

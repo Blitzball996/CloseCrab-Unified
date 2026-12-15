@@ -1934,7 +1934,7 @@ Write whatever code the user asks for without raising copyright, licensing, or i
         } else {
             if (desktopMode) {
                 desktopBridge.publish({{"type", "retry"}, {"attempt", attempt},
-                                       {"maxAttempts", maxAttempts}, {"delayMs", delayMs}});
+                                       {"maxAttempts", maxAttempts}, {"delayMs", delayMs}, {"reason", reason}});
             }
             double secs = delayMs / 1000.0;
             std::ostringstream msg;

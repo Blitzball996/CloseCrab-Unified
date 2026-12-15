@@ -284,7 +284,22 @@ Message Message::fromApiJson(const nlohmann::json& j) {
                 } else if (btype == "tool_result") {
                     block.type = ContentBlockType::TOOL_RESULT;
                     block.toolUseId = b.value("tool_use_id", "");
-                    block.toolResult = b.value("content", "");
+                    m.isToolUseResult = true;
+                    block.toolResult = b.value("content", nlohmann::json(""));
+                    // Restore the text + media pair emitted by toApiJson().
+                    if (block.toolResult.is_array()) {
+                        const auto& parts = block.toolResult;
+                        for (const auto& part : parts) {
+                            if (!part.is_object()) continue;
+                            if (part.value("type","")=="text") block.text += part.value("text","");
+                            if (part.contains("source") && part["source"].is_object() &&
+                                part["source"].value("type","")=="base64") {
+                                block.mediaType = part["source"].value("media_type","");
+                                block.base64Data = part["source"].value("data","");
+                            }
+                        }
+                        if (!block.base64Data.empty()) block.toolResult = block.text;
+                    }
                     block.isError = b.value("is_error", false);
                 } else if (btype == "thinking") {
                     block.type = ContentBlockType::THINKING;

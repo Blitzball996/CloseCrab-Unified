@@ -733,7 +733,12 @@ void QueryEngine::submitMessage(const std::string& prompt, const QueryCallbacks&
 
         // Strategy-based compaction (check every 3 turns instead of 5 for better responsiveness)
         if (turnCount % 3 == 0) {
-            compactor_.compactIfNeeded(messages_, config_.apiClient);
+            persistTranscriptDelta();
+            if (compactor_.compactIfNeeded(messages_, config_.apiClient)) {
+                lastPersistedIndex_ = messages_.size();
+                lastKnownInputTokens_ = 0;
+                lastKnownTokensAtMessageIndex_ = 0;
+            }
         }
 
         // Pre-flight size check: hybrid token estimation (like Claude Code/JackProAI)
@@ -821,7 +826,9 @@ void QueryEngine::submitMessage(const std::string& prompt, const QueryCallbacks&
                 if (estimatedTokens > AUTOCOMPACT_THRESHOLD) {
                     spdlog::warn("Pre-flight Layer 3 (Compact): still at {} tokens, force compacting...",
                                  estimatedTokens);
+                    persistTranscriptDelta();
                     compactor_.forceCompact(messages_, config_.apiClient);
+                    lastPersistedIndex_ = messages_.size();
                     contextCollapse_.reset();  // Compaction invalidates collapsed entries
                     lastKnownInputTokens_ = 0;
                     lastKnownTokensAtMessageIndex_ = 0;
@@ -959,7 +966,11 @@ void QueryEngine::submitMessage(const std::string& prompt, const QueryCallbacks&
         );
         } catch (const APIError& e) {
             if (ErrorRecovery::isPromptTooLong(e)) {
+                persistTranscriptDelta();
                 auto recovery = ErrorRecovery::handlePromptTooLong(messages_, config_.apiClient, compactor_);
+                lastPersistedIndex_ = messages_.size();
+                lastKnownInputTokens_ = 0;
+                lastKnownTokensAtMessageIndex_ = 0;
                 if (recovery.success) {
                     spdlog::info("Recovered from prompt too long: {}", recovery.reason);
                     continue; // Retry the turn
@@ -970,43 +981,12 @@ void QueryEngine::submitMessage(const std::string& prompt, const QueryCallbacks&
             // input. The query loop only breaks on non-retryable errors (auth).
             spdlog::debug("API call failed: {}", e.what());
             if (e.type == APIErrorType::OVERLOADED || e.type == APIErrorType::SERVER_ERROR) {
-                // Server error after all in-client retries were exhausted. On a
-                // long conversation this is almost always the proxy rejecting an
-                // oversized request, not genuine provider overload — and the
-                // RemoteAPIClient retry-compaction only shrank the request COPY,
-                // not our persistent messages_. So if we don't compact here, the
-                // user's next message resends the same oversized history and 503s
-                // again — the exact "轮数一长又 503" loop. Surgically compact now
-                // so the next turn starts smaller — UNLESS the circuit breaker has
-                // tripped (compaction stopped helping), in which case retrying is
-                // futile and we just preserve context and tell the user to wait.
-                bool shrank = false;
-                if (consecutiveCompactionFailures_ < MAX_COMPACTION_FAILURES) {
-                    shrank = ErrorRecovery::handlePromptTooLong(
-                                 messages_, config_.apiClient, compactor_).success;
-                    if (shrank) {
-                        consecutiveCompactionFailures_ = 0;
-                    } else {
-                        consecutiveCompactionFailures_++;
-                        if (consecutiveCompactionFailures_ >= MAX_COMPACTION_FAILURES) {
-                            spdlog::warn("Compaction circuit breaker tripped after {} failures — "
-                                         "context is irrecoverable by trimming; stopping retries",
-                                         consecutiveCompactionFailures_);
-                        }
-                    }
-                } else {
-                    spdlog::info("Compaction circuit breaker open — skipping futile compaction");
-                }
-                if (shrank) {
-                    spdlog::warn("Post-503 auto-compaction applied; next message will send a smaller context");
-                    if (callbacks.onError) callbacks.onError(
-                        "API busy after retries — I trimmed old context automatically. "
-                        "Send another message to continue (it should go through now).");
-                } else {
-                    if (callbacks.onError) callbacks.onError(
-                        "API temporarily unavailable after retries. Your conversation is preserved — just send another message to continue.");
-                }
-            } else if (e.type == APIErrorType::AUTH_ERROR || e.type == APIErrorType::INCOMPLETE_RESPONSE) {
+                // A provider outage is not a context-length signal. Explicit
+                // size errors already go through handlePromptTooLong above.
+                if (callbacks.onError) callbacks.onError(
+                    "API temporarily unavailable after retries. Your conversation is preserved. Send another message to continue.");
+            } else if (e.type == APIErrorType::BALANCE_RESERVED || e.type == APIErrorType::PAYMENT_REQUIRED ||
+                       e.type == APIErrorType::AUTH_ERROR || e.type == APIErrorType::INCOMPLETE_RESPONSE) {
                 if (callbacks.onError) callbacks.onError(e.what());
             } else if (e.type == APIErrorType::INVALID_REQUEST) {
                 // 400 INVALID_REQUEST: the request body was structurally rejected
@@ -1044,9 +1024,7 @@ void QueryEngine::submitMessage(const std::string& prompt, const QueryCallbacks&
             callbacks.goal->usage(usageIn + (usageOut ? usageOut : static_cast<int64_t>(accumulatedText.size()/3+1)));
         }
         if (apiCallFailed) break; // Don't continue the turn loop on API failure
-        // A turn completed successfully — the context is healthy again, so reset
-        // the post-503 compaction circuit breaker.
-        consecutiveCompactionFailures_ = 0;
+
 
         { FILE* t = closecrab::traceOpen(); if(t){fprintf(t,"[turn%d] post-stream stopReason=%s tools=%zu text=%zu\n", turnCount, stopReason.c_str(), pendingToolCalls.size(), accumulatedText.size()); fclose(t);} }
 
@@ -1241,6 +1219,7 @@ void QueryEngine::submitMessage(const std::string& prompt, const QueryCallbacks&
                 }
             }
 
+            persistTranscriptDelta();
             ToolBatch batch;
             for (const auto& call : pendingToolCalls)
                 batch.emplace_back(call.toolName, call.toolInput);

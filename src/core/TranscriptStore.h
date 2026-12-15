@@ -129,6 +129,15 @@ public:
                     }
                     if (m.contains("timestamp") && m["timestamp"].is_number())
                         msg.timestamp = m["timestamp"].get<int64_t>();
+                    // Legacy transcripts can repeat the same tool batch immediately
+                    // before its real results. Keep the copy nearest those results.
+                    if (role == "assistant" && !out.empty() && out.back().role == MessageRole::ASSISTANT &&
+                        std::any_of(msg.content.begin(), msg.content.end(), [](const auto& block) {
+                            return block.type == ContentBlockType::TOOL_USE && !block.toolUseId.empty();
+                        }) && msg.toApiJson() == out.back().toApiJson()) {
+                        out.back() = std::move(msg);
+                        continue;
+                    }
                     // Keep it only if it carries something.
                     if (!msg.content.empty() || !msg.getText().empty())
                         out.push_back(std::move(msg));

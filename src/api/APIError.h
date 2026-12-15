@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <nlohmann/json.hpp>
 #include <algorithm>
 #include <stdexcept>
 #include <string>
@@ -13,6 +14,8 @@ namespace closecrab {
 
 enum class APIErrorType {
     AUTH_ERROR,         // 401, 403
+    PAYMENT_REQUIRED,
+    BALANCE_RESERVED,
     RATE_LIMIT,         // 429
     OVERLOADED,         // 529
     SERVER_ERROR,       // 500, 502, 503, 504
@@ -26,6 +29,8 @@ enum class APIErrorType {
 inline std::string apiErrorTypeName(APIErrorType t) {
     switch (t) {
         case APIErrorType::AUTH_ERROR: return "AuthError";
+        case APIErrorType::PAYMENT_REQUIRED: return "PaymentRequired";
+        case APIErrorType::BALANCE_RESERVED: return "BALANCE_RESERVED";
         case APIErrorType::RATE_LIMIT: return "RateLimitError";
         case APIErrorType::OVERLOADED: return "OverloadedError";
         case APIErrorType::SERVER_ERROR: return "ServerError";
@@ -50,6 +55,7 @@ inline APIErrorType classifyHttpStatus(long httpStatus) {
     switch (httpStatus) {
         case 400: return APIErrorType::INVALID_REQUEST;
         case 401: case 403: return APIErrorType::AUTH_ERROR;
+        case 402: return APIErrorType::PAYMENT_REQUIRED;
         case 413: return APIErrorType::CONTEXT_TOO_LONG;
         case 429: return APIErrorType::RATE_LIMIT;
         case 500: case 502: case 503: case 504: return APIErrorType::SERVER_ERROR;
@@ -58,6 +64,28 @@ inline APIErrorType classifyHttpStatus(long httpStatus) {
             if (httpStatus >= 500) return APIErrorType::SERVER_ERROR;
             return APIErrorType::UNKNOWN;
     }
+}
+
+// Only explicit reservations may clear as other requests finish.
+inline APIError decodeHttpError(int status, const std::string& body) {
+    const auto root = nlohmann::json::parse(body, nullptr, false);
+    const auto& detail = root.contains("error") && root["error"].is_object() ? root["error"] : root;
+    if (status == 402) {
+        if ((root.contains("code") && root["code"] == "BALANCE_RESERVED") ||
+            (detail.contains("code") && detail["code"] == "BALANCE_RESERVED"))
+            return {APIErrorType::BALANCE_RESERVED, status,
+                    "Other requests have reserved the available balance. Wait for them to finish, then continue."};
+        return {APIErrorType::PAYMENT_REQUIRED, status,
+                "Payment required. Check your API provider's balance and billing settings."};
+    }
+    std::string message = "HTTP " + std::to_string(status);
+    for (const auto* item : {&detail, &root}) {
+        if (item->contains("message") && (*item)["message"].is_string()) {
+            message = (*item)["message"].get<std::string>().substr(0, 1024);
+            break;
+        }
+    }
+    return {classifyHttpStatus(status), status, message};
 }
 
 inline int anthropicStreamErrorHttpStatus(const std::string& errorType) {
@@ -74,7 +102,8 @@ inline int anthropicStreamErrorHttpStatus(const std::string& errorType) {
 }
 
 inline bool isRetryable(APIErrorType type) {
-    return type == APIErrorType::RATE_LIMIT
+    return type == APIErrorType::BALANCE_RESERVED
+        || type == APIErrorType::RATE_LIMIT
         || type == APIErrorType::OVERLOADED
         || type == APIErrorType::SERVER_ERROR
         || type == APIErrorType::NETWORK_ERROR;
@@ -102,7 +131,8 @@ void withRetry(Fn fn, int maxRetries = 5, std::function<bool()> canRetry = {},
             return; // Success
         } catch (const APIError& e) {
             attempt++;
-            if (!isRetryable(e.type) || attempt > maxRetries || (canRetry && !canRetry())) {
+            const int limit = e.type == APIErrorType::BALANCE_RESERVED ? (std::min)(2, maxRetries) : maxRetries;
+            if (!isRetryable(e.type) || attempt > limit || (canRetry && !canRetry())) {
                 throw; // Non-retryable or exhausted retries
             }
             // Exponential backoff: 2s, 4s, 8s, 16s, 32s
@@ -115,8 +145,8 @@ void withRetry(Fn fn, int maxRetries = 5, std::function<bool()> canRetry = {},
             }
             delayMs = std::min(delayMs, 60000); // Cap at 60s
             spdlog::warn("{} (attempt {}/{}), retrying in {}ms...",
-                         e.what(), attempt, maxRetries, delayMs);
-            if (onRetry) onRetry(attempt, maxRetries, delayMs, e.type);
+                         e.what(), attempt, limit, delayMs);
+            if (onRetry) onRetry(attempt, limit, delayMs, e.type);
             if (!waitForRetry(delayMs, abortFlag)) return;
         }
     }

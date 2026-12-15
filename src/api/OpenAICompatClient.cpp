@@ -300,10 +300,7 @@ static void performOAICurl(
     }
 
     if (httpCode >= 400) {
-        auto errType = closecrab::classifyHttpStatus(httpCode);
-        std::string errorMessage = "HTTP " + std::to_string(httpCode);
-        if (!curlCtx.responseBody.empty()) errorMessage += ": " + curlCtx.responseBody;
-        throw closecrab::APIError(errType, static_cast<int>(httpCode), std::move(errorMessage));
+        throw closecrab::decodeHttpError(static_cast<int>(httpCode), curlCtx.responseBody);
     }
 }
 
@@ -316,6 +313,7 @@ void throwStreamError(const nlohmann::json& error) {
         ? error["type"].get<std::string>() : "";
     const std::string name = code.is_string() ? code.get<std::string>() : type;
     int status = code.is_number_integer() ? code.get<int>() : 0;
+    if (name == "BALANCE_RESERVED" || status == 402) throw decodeHttpError(402, error.dump());
     if (name == "server_error" || type == "server_error") status = 500;
     else if (name == "rate_limit_exceeded" || type == "rate_limit_error") status = 429;
     else if (name == "overloaded_error") status = 529;

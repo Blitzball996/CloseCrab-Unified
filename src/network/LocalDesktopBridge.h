@@ -53,7 +53,20 @@ public:
     void stop() { { std::lock_guard<std::mutex> g(mutex_); stopped_=true; choiceCancelled_=true; cv_.notify_all(); } if(server_)server_->stop(); if(active_==this)active_=nullptr; server_.reset(); }
     void publish(nlohmann::json event) noexcept { if(!server_)return; try { std::lock_guard<std::mutex> g(mutex_); publishLocked(std::move(event)); } catch(...){} }
     void ready(const std::string& session,const std::string& model,const std::string& cwd) { if(!server_)return; std::lock_guard<std::mutex> g(mutex_); ready_=true; publishLocked({{"type","ready"},{"sessionId",session},{"model",model},{"cwd",cwd}}); }
-    bool takeInput(std::string& input) { std::lock_guard<std::mutex> g(mutex_); ready_=false; if(!pendingInput_)return false; input=std::move(*pendingInput_); pendingInput_.reset(); return true; }
+    bool takeInput(std::string& input) {
+        std::lock_guard<std::mutex> g(mutex_);
+        ready_ = false;
+        if (!pendingInput_) return false;
+        input = std::move(*pendingInput_);
+        pendingInput_.reset();
+        if (!pendingId_.empty()) {
+            consumed_.push_back(pendingId_);
+            if (consumed_.size() > 128) consumed_.pop_front();
+            publishLocked({{"type","input_consumed"},{"requestId",pendingId_}});
+            pendingId_.clear();
+        }
+        return true;
+    }
     // Only the foreground turn can accept additions. Queue entries never wake
     // the console while a command or approval is already in progress.
     std::string beginTurn(const std::string& id) {
@@ -101,13 +114,30 @@ private:
         if(!clients_[&ws]){
             if(type!="auth"||m.value("token","")!=token_){g.unlock();ws.close(1008,"Authentication required");return;}
             clients_[&ws]=true; const uint64_t after=m.value("after",uint64_t(0));
-            ws.send(nlohmann::json{{"type","connected"},{"version",1},{"ready",ready_},{"oldest",backlog_.empty()?sequence_:backlog_.front().first}}.dump());
+            ws.send(nlohmann::json{{"type","connected"},{"inputReceipts",true},{"version",1},{"ready",ready_},{"oldest",backlog_.empty()?sequence_:backlog_.front().first}}.dump());
             for(const auto& e:backlog_)if(e.first>after)ws.send(e.second);return;
         }
         if(type=="prepare_input"){
             const auto rid=m.value("requestId","");const auto value=m.value("content","");
-            if(!ready_||pendingInput_||!choiceId_.empty()||value.empty()){ws.send(nlohmann::json{{"type","input_rejected"},{"requestId",rid}}.dump());return;}
+            if (!rid.empty() && std::find(consumed_.begin(), consumed_.end(), rid) != consumed_.end()) {
+                ws.send(nlohmann::json{{"type","input_consumed"},{"requestId",rid}}.dump());
+                return;
+            }
+            if (!rid.empty() && rid == pendingId_ && pendingInput_ && *pendingInput_ == value) {
+                ws.send(nlohmann::json{{"type","input_prepared"},{"requestId",rid}}.dump());
+                return;
+            }
+            if(!ready_||pendingInput_||!choiceId_.empty()||value.empty()||rid.size()>128){ws.send(nlohmann::json{{"type","input_rejected"},{"requestId",rid}}.dump());return;}
+            pendingId_=rid;
             ready_=false;pendingInput_=value;ws.send(nlohmann::json{{"type","input_prepared"},{"requestId",rid}}.dump());
+        }else if(type=="cancel_input"){
+            const auto rid=m.value("requestId","");
+            if (!rid.empty() && rid == pendingId_ && pendingInput_) {
+                pendingInput_.reset();
+                pendingId_.clear();
+                ready_=true;
+                publishLocked({{"type","ready"}});
+            }
         }else if(type=="addition"){
             const auto id=m.value("requestId",""),mode=m.value("mode",""),value=m.value("content","");
             bool ok=!turn_.empty() && m.value("turnId","")==turn_ && !id.empty() && id.size()<=96 &&
@@ -141,6 +171,8 @@ private:
     std::deque<std::string> receipts_;
     std::deque<nlohmann::json> inbox_;
     std::string token_,choiceId_;std::optional<std::string> pendingInput_;
+    std::string pendingId_;
+    std::deque<std::string> consumed_;
     std::deque<std::pair<uint64_t,std::string>> backlog_;
     size_t backlogBytes_=0,choiceOptions_=0;uint64_t sequence_=0,requestSequence_=0;
     bool ready_=false,stopped_=false,choiceAnswered_=false,choiceCancelled_=false,choiceCustom_=false;

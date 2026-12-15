@@ -195,8 +195,10 @@ private:
             }
         }
 
-        if (filtered.size() < beforeSize) {
-            messages = std::move(filtered);
+        // Every retained message has already been moved out, including
+        // when there were no system messages to remove.
+        messages = std::move(filtered);
+        if (messages.size() < beforeSize) {
             spdlog::info("Removed {} SYSTEM messages, kept last compact boundary",
                          beforeSize - messages.size());
             return {true, "compacted",
