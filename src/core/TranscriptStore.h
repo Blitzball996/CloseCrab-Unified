@@ -35,9 +35,15 @@ public:
         projectKey() = makeProjectKey(projectCwd);
     }
 
-    // <cwd>/data/transcripts[/<projectKey>]/<sessionId>.jsonl
+    // The desktop host configures this path before creating any sessions.
+    // Standalone CLI clients keep the default location.
+    static std::filesystem::path& root() {
+        static std::filesystem::path base = std::filesystem::path("data") / "transcripts";
+        return base;
+    }
+
     static std::filesystem::path dir() {
-        std::filesystem::path base = std::filesystem::path("data") / "transcripts";
+        const auto base = root();
         const std::string& key = projectKey();
         return key.empty() ? base : (base / key);
     }
@@ -103,7 +109,7 @@ public:
         // bucket, look there too, so an explicit /resume <old-id> still works.
         if (!projectKey().empty() && !std::filesystem::exists(p, ec)) {
             std::filesystem::path legacy =
-                std::filesystem::path("data") / "transcripts" / (sessionId + ".jsonl");
+                root() / (sessionId + ".jsonl");
             if (std::filesystem::exists(legacy, ec)) p = legacy;
         }
         std::ifstream f(p, std::ios::binary);
@@ -188,7 +194,12 @@ public:
                     }
                     if (info.firstUserPreview.empty() && m.value("role", "") == "user") {
                         std::string t = m.value("text", "");
-                        if (t.size() > 50) t = t.substr(0, 50) + "...";
+                        size_t end = 0;
+                        for (int count = 0; end < t.size() && count < 50; ++count) {
+                            ++end;
+                            while (end < t.size() && (static_cast<unsigned char>(t[end]) & 0xc0) == 0x80) ++end;
+                        }
+                        if (end < t.size()) t = t.substr(0, end) + "...";
                         info.firstUserPreview = t;
                     }
                 } catch (...) {}

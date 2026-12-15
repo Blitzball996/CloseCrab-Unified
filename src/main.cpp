@@ -901,6 +901,8 @@ int main(int argc, char* argv[]) {
     bool verbose = false;
 
     app.add_option("-c,--config", configPath, "Config file path");
+    std::string desktopTranscripts;
+    app.add_option("--desktop-transcripts", desktopTranscripts, "Desktop transcript directory");
     app.add_option("-m,--model", modelPath, "Local model path override");
     app.add_option("--api-key", apiKey, "API key");
     app.add_option("--api-url", apiBaseUrl, "API base URL");
@@ -1076,6 +1078,14 @@ int main(int argc, char* argv[]) {
     // Bucket session transcripts per project so /resume in this directory only
     // ever shows THIS project's history (fixes "resume 串项目" — every project was
     // sharing one flat data/transcripts dir under the app-data folder).
+    if (!desktopTranscripts.empty() && std::getenv("CLOSECRAB_DESKTOP")) {
+        auto root = fs::u8path(desktopTranscripts);
+        if (!root.is_absolute()) {
+            std::cerr << "Invalid desktop transcript directory\n";
+            return 1;
+        }
+        closecrab::TranscriptStore::root() = std::move(root);
+    }
     closecrab::TranscriptStore::setProject(userProjectCwd);
 
     // ---- Load settings.json ----
