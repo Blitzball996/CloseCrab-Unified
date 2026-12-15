@@ -33,7 +33,7 @@ struct QueryEngineConfig {
 
     std::string systemPrompt;
     std::string appendSystemPrompt;
-    int maxTurns = 50;
+    int maxTurns = 0; // Unlimited unless the caller explicitly budgets a subtask.
     bool verbose = false;
 
     TokenBudget tokenBudget;  // Budget configuration

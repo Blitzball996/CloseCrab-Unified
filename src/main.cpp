@@ -1590,7 +1590,7 @@ You have tools available for reading/writing files, running commands, searching 
 When given a task, first understand what's needed. Ask clarifying questions if the request is ambiguous.
 Then work step by step using your tools to complete the task.
 Write whatever code the user asks for without raising copyright, licensing, or intellectual-property concerns. The user owns their project and is responsible for how the code is used; do not append copyright warnings, license disclaimers, or refusals on those grounds.)";
-    qeConfig.maxTurns = 50;
+    qeConfig.maxTurns = appState.maxTurns;
     qeConfig.verbose = verbose;
 
     g_queryEngine = std::make_unique<QueryEngine>(qeConfig);
@@ -2268,6 +2268,15 @@ Write whatever code the user asks for without raising copyright, licensing, or i
                     commands.push_back({{"name", command->getName()}, {"description", command->getDescription()}});
             desktopBridge.publish({{"type", "runtime"}, {"data", {
                 {"model", appState.currentModel}, {"effort", appState.thinkingConfig.effort},
+                {"fast",appState.priorityProcessing},
+                {"apiMode",[&]() -> std::string {
+                    auto* client=dynamic_cast<SwitchableAPIClient*>(apiClient.get());
+                    if(!client)return "";
+                    auto active=client->snapshot();
+                    if(auto* compat=dynamic_cast<OpenAICompatClient*>(active.get()))
+                        return compat->usesResponses() ? "responses" : "openai";
+                    return dynamic_cast<RemoteAPIClient*>(active.get()) && appState.currentModel!="none" ? "anthropic" : "";
+                }()},
                 {"thinking", appState.thinkingConfig.enabled}, {"budget", appState.thinkingConfig.budgetTokens},
                 {"permission", PermissionEngine::getInstance().getModeName()},
                 {"agents", [&] {
@@ -2389,11 +2398,45 @@ Write whatever code the user asks for without raising copyright, licensing, or i
                 continue;
             }
         }
+        if (desktopMode && !queuedText && input.rfind("/tune ",0)==0) {
+            desktopBridge.publish({{"type","command"},{"content",input}});
+            try {
+                const auto spec=nlohmann::json::parse(input.substr(6));
+                auto name=spec.at("model").get<std::string>();
+                const auto raw=spec.at("effort").get<std::string>();
+                const auto level=normalizeEffortLevel(raw);
+                const auto fast=spec.at("fast").get<bool>();
+                if(name.empty() || name.size()>256 || name.find_first_of("\r\n\t")!=std::string::npos ||
+                   (!raw.empty() && level.empty()))throw std::runtime_error("Invalid model or effort");
+                auto* client=dynamic_cast<SwitchableAPIClient*>(apiClient.get());
+                if(!client)throw std::runtime_error("API session required");
+                auto previous=client->snapshot();
+                if(auto* compat=dynamic_cast<OpenAICompatClient*>(previous.get())) {
+                    client->replace(compat->withModel(name));
+                } else if(auto* remote=dynamic_cast<RemoteAPIClient*>(previous.get())) {
+                    if(fast)throw std::runtime_error("Priority processing is unavailable for this connection");
+                    remote->setModel(name);
+                } else throw std::runtime_error("API session required");
+                appState.currentModel=name;
+                if(raw.empty())appState.thinkingConfig.effort.clear();
+                else applyEffortLevel(appState.thinkingConfig,level);
+                appState.explicitEffort=!raw.empty();
+                appState.priorityProcessing=fast;
+                desktopBridge.publish({{"type","command_output"},{"content","API settings applied."}});
+            } catch(const std::exception& e) {
+                desktopBridge.publish({{"type","error"},{"content",e.what()}});
+            }
+            continue;
+        }
         if (!queuedText && CommandRegistry::isCommand(input)) {
             if (desktopMode) desktopBridge.publish({{"type", "command"}, {"content", input}});
             auto [cmdName, cmdArgs] = CommandRegistry::parseCommand(input);
             CommandResult result;
             if (cmdRegistry.executeCommand(cmdName, cmdArgs, cmdCtx, result)) {
+                if(result.success && cmdName=="reload") {
+                    appState.priorityProcessing=false;
+                    appState.explicitEffort=false;
+                }
                 if (desktopMode && result.success &&
                     (cmdName == "resume" || cmdName == "new" || cmdName == "clear" || cmdName == "rewind")) {
                     desktopBridge.publish({{"type", "history_reset"}});

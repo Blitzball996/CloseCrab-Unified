@@ -432,8 +432,9 @@ public:
     std::string getDescription() const override { return "Toggle fast mode"; }
 
     CommandResult execute(const std::string& args, CommandContext& ctx) override {
-        ctx.appState->fastMode = !ctx.appState->fastMode;
-        ctx.print("Fast mode: " + std::string(ctx.appState->fastMode ? "ON" : "OFF") + "\n");
+        if (!args.empty() && args != "on" && args != "off") return CommandResult::fail("Usage: /fast [on|off]");
+        ctx.appState->priorityProcessing = args.empty() ? !ctx.appState->priorityProcessing : args=="on";
+        ctx.print("API priority requested: " + std::string(ctx.appState->priorityProcessing ? "ON" : "OFF") + "\n");
         return CommandResult::ok();
     }
 };

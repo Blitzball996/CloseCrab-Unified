@@ -3,6 +3,7 @@
 #include "APIClient.h"
 #include "StreamParser.h"
 #include <string>
+#include <memory>
 
 namespace closecrab {
 
@@ -27,6 +28,12 @@ public:
     bool supportsThinking() const override { return false; }
 
     void setSupportsTools(bool v) { supportsTools_ = v; }
+    bool usesResponses() const { return responses_; }
+    std::shared_ptr<OpenAICompatClient> withModel(const std::string& model) const {
+        auto client = std::make_shared<OpenAICompatClient>(apiKey_, baseUrl_, model, responses_);
+        client->setSupportsTools(supportsTools_);
+        return client;
+    }
 
 private:
     nlohmann::json buildRequestBody(const std::vector<Message>& messages,

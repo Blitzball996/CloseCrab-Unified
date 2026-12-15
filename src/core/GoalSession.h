@@ -17,7 +17,7 @@ class GoalSession {
     Json state_ = nullptr;
     std::function<void(const Json&)> notify_;
     std::set<size_t> evidence_;
-    int windowProgress_ = 0, lastProgress_ = 0;
+    int lastProgress_ = 0;
     bool checking_ = false;
     std::string lastCommand_;
     // Keep metadata in memory. A command result may only sign off the same
@@ -160,7 +160,7 @@ public:
                 status("complete","Accepted by user");return {};
             }
             if(state_["status"]=="complete")throw std::runtime_error("Goal already complete.");
-            if(state_["calls"].get<int>()>=state_["limit"].get<int>() ||
+            if((state_["limit"].get<int>()>0 && state_["calls"].get<int>()>=state_["limit"].get<int>()) ||
                 state_["tokens"].get<int64_t>()>=state_["tokenBudget"].get<int64_t>())
                 throw std::runtime_error("Budget exhausted. Start a new goal with a new budget.");
             state_["idle"]=0;
@@ -181,15 +181,15 @@ public:
                         (kind=="contains"&&value.empty()))throw std::runtime_error("Invalid project file check.");
                 clean.push_back({{"kind",kind},{"path",file},{"value",value}});
             }
-            auto limit=spec.value("limit",100);
+            auto limit=spec.value("limit",0);
             auto budget=spec.value("tokenBudget",500000);
-            if(limit<1||limit>500||budget<1||budget>10000000)throw std::runtime_error("Goal budget out of range.");
+            if(limit<0||budget<1||budget>10000000)throw std::runtime_error("Goal budget out of range.");
             state_={{"id",id_},{"objective",objective},{"checks",clean},{"calls",0},{"limit",limit},{"tokens",0},
                     {"tokenBudget",budget},{"idle",0},{"revision",1},{"progress",0},{"history",Json::array()}};
         }
         invalidate(); checking_=false; evidence_.clear();watched_.clear();
         for(const auto& c:state_["checks"])if(c["kind"]!="test")watch(c.value("path",""));
-        windowProgress_=lastProgress_=state_.at("progress").get<int>();
+        lastProgress_=state_.at("progress").get<int>();
         status("active","Working");
         return requirements();
     }
@@ -203,7 +203,7 @@ public:
     }
     bool next() {
         if(!active())return true;
-        if(state_.at("calls").get<int>()>=state_.at("limit").get<int>() ||
+        if((state_.at("limit").get<int>()>0 && state_.at("calls").get<int>()>=state_.at("limit").get<int>()) ||
            state_.at("tokens").get<int64_t>()>=state_.at("tokenBudget").get<int64_t>()){
             status("budget","Budget reached");return false;
         }
@@ -250,13 +250,7 @@ public:
         }
         save();
     }
-    bool renew() {
-        if(!active())return false;
-        int progress=state_["progress"].get<int>();
-        if(progress<=windowProgress_)return false;
-        windowProgress_=progress;
-        return true;
-    }
+
     std::string evaluate() {
         if(!active())return {};
         auto& checks=state_.at("checks");

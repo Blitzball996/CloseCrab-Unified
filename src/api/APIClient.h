@@ -70,6 +70,8 @@ struct ModelConfig {
     // sonnet-4-6+, opus-4-8). Sent as output_config.effort + the effort beta
     // header. See RemoteAPIClient::buildRequestBody.
     std::string effort = "";
+    bool priorityProcessing = false;
+    bool explicitEffort = false;
 
     // Tool use
     nlohmann::json tools = nlohmann::json::array();

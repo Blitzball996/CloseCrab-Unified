@@ -256,6 +256,8 @@ ModelConfig QueryEngine::buildModelConfig() const {
         // Native reasoning effort (Claude Code 2.1.x). On effort-capable models
         // this supersedes the thinking budget — see RemoteAPIClient::buildRequestBody.
         mc.effort = config_.appState->thinkingConfig.effort;
+        mc.priorityProcessing = config_.appState->priorityProcessing;
+        mc.explicitEffort = config_.appState->explicitEffort;
     }
 
     // Send tool definitions to API (remote APIs use native tool_use)
@@ -716,8 +718,7 @@ void QueryEngine::submitMessage(const std::string& prompt, const QueryCallbacks&
         return !pending.empty();
     };
     while (!interrupted_) {
-        if (turnCount >= config_.maxTurns && callbacks.goal && callbacks.goal->renew()) turnCount=0;
-        if (turnCount >= config_.maxTurns) {
+        if (config_.maxTurns > 0 && turnCount >= config_.maxTurns) {
             if (callbacks.onError) callbacks.onError("Reached the limit of " +
                 std::to_string(config_.maxTurns) + " model turns. Send a message to continue.");
             break;
@@ -996,8 +997,7 @@ void QueryEngine::submitMessage(const std::string& prompt, const QueryCallbacks&
                 // Log the full error so the specific cause is visible.
                 spdlog::error("API 400 INVALID_REQUEST: {}", e.what());
                 if (callbacks.onError) callbacks.onError(
-                    std::string("API rejected the request (400): ") + e.what() +
-                    "\nTry /compact to reduce context, or /clear to start fresh.");
+                    std::string("API rejected the request (400): ") + e.what());
             } else {
                 // Network error — tell user
                 if (callbacks.onError) callbacks.onError(

@@ -71,12 +71,39 @@ inline APIError decodeHttpError(int status, const std::string& body) {
     const auto root = nlohmann::json::parse(body, nullptr, false);
     const auto& detail = root.contains("error") && root["error"].is_object() ? root["error"] : root;
     if (status == 402) {
+        nlohmann::json money=nlohmann::json::object();
+        // Only allow explicit decimal amounts and currency. Never include
+        // raw errors, token counts or a service's internal quota units.
+        auto collect = [&](const nlohmann::json& data) {
+            if(!data.is_object())return;
+            if(data.contains("currency") && data["currency"].is_string()){
+                auto c=data["currency"].get<std::string>();
+                if(c.size()==3 && c.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ")==std::string::npos)
+                    money["currency"]=c;
+            }
+            for (const auto* field : {"balance","available_balance","reserved_amount","reserved_balance",
+                                      "required_amount","estimated_cost","shortfall","deficit"}) {
+                if(!data.contains(field))continue;
+                const auto& item=data.at(field);
+                auto val=item.is_number()?item.dump():item.is_string()?item.get<std::string>():"";
+                auto dot=val.find('.');
+                if(val.empty() || val.size()>26 || val.find_first_not_of("0123456789.")!=std::string::npos ||
+                   dot==0 || dot==val.size()-1 || dot!=val.rfind('.'))continue;
+                money[field]=val;
+            }
+        };
+        for (const auto* obj : {&root,&detail}) {
+            collect(*obj);
+            for(const auto* key:{"data","details","billing","metadata"})
+                if(obj->contains(key))collect(obj->at(key));
+        }
+        const std::string info=money.empty()?"":"\nBilling: "+money.dump();
         if ((root.contains("code") && root["code"] == "BALANCE_RESERVED") ||
             (detail.contains("code") && detail["code"] == "BALANCE_RESERVED"))
             return {APIErrorType::BALANCE_RESERVED, status,
-                    "Other requests have reserved the available balance. Wait for them to finish, then continue."};
+                    "Other requests have reserved the available balance. Wait for them to finish, then continue."+info};
         return {APIErrorType::PAYMENT_REQUIRED, status,
-                "Payment required. Check your API provider's balance and billing settings."};
+                "Payment required. Check your API provider's balance and billing settings."+info};
     }
     std::string message = "HTTP " + std::to_string(status);
     for (const auto* item : {&detail, &root}) {

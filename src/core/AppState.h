@@ -102,6 +102,8 @@ struct AppState {
     PermissionMode permissionMode = PermissionMode::DEFAULT;
     bool planMode = false;
     bool fastMode = false;
+    bool priorityProcessing = false;
+    bool explicitEffort = false;
     bool vimMode = false;
     bool voiceEnabled = false;
     bool coordinatorMode = false;  // claude-code coordinator: orchestrate workers only
