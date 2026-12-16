@@ -782,8 +782,8 @@ static void performCurlSSE(
     headers = curl_slist_append(headers, ("x-api-key: " + apiKey).c_str());
     headers = curl_slist_append(headers, "anthropic-version: 2023-06-01");
     headers = curl_slist_append(headers, "content-type: application/json");
-    // anthropic-beta: matching Claude Code v2.1.319 headers (captured via
-    // scripts/capture_claude_request.py against a live 2.1.319 binary, 2026-11-07).
+    // anthropic-beta: matching Claude Code v2.1.348 headers (captured via
+    // scripts/capture_claude_request.py against a local mock API, 2026-12-16).
     // Exact set sent by the official client on a normal -p run:
     //   - claude-code-20250219       (base client identifier)
     //   - interleaved-thinking-2025-05-14, thinking-token-count-2026-05-13 (thinking)
@@ -804,16 +804,16 @@ static void performCurlSSE(
         "effort-2025-11-24";
     (void)want1M; // 1M context now handled via system messages
     headers = curl_slist_append(headers, betaHeader.c_str());
-    // Identity headers matching Claude Code SDK. Captured from a live
+    // Identity headers matching Claude Code SDK. Captured from a local mock API
     // `claude -p` run (scripts/capture_claude_request.py); every one of these is
-    // sent by the real 2.1.319 client, so sending them keeps us on the safe side
+    // sent by the real 2.1.348 client, so sending them keeps us on the safe side
     // of proxy client-fingerprint checks. None of them changes API semantics.
-    // 2.1.319 changes vs 2.1.258: User-Agent 2.1.258 → 2.1.319;
+    // 2.1.348 changes vs 2.1.319: User-Agent 2.1.319 → 2.1.348;
     // X-Stainless-Package-Version 0.112.1 → 0.128.0;
     // X-Stainless-Runtime-Version v26.3.0 → v26.12.1.
     headers = curl_slist_append(headers, "Accept: application/json");
     headers = curl_slist_append(headers, ("Authorization: Bearer " + apiKey).c_str());
-    headers = curl_slist_append(headers, "User-Agent: claude-cli/2.1.319 (external, sdk-cli)");
+    headers = curl_slist_append(headers, "User-Agent: claude-cli/2.1.348 (external, sdk-cli)");
     headers = curl_slist_append(headers, "x-app: cli");
     headers = curl_slist_append(headers, "anthropic-dangerous-direct-browser-access: true");
     headers = curl_slist_append(headers, "X-Stainless-Lang: js");

@@ -87,6 +87,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
 
+class QuietThreadingHTTPServer(http.server.ThreadingHTTPServer):
+    def handle_error(self, *_args):
+        pass
+
+
 def run_claude(settings_path):
     claude = shutil.which("claude") or shutil.which("claude.exe")
     if not claude:
@@ -102,7 +107,17 @@ def run_claude(settings_path):
         print("[WARN] claude exited %d: %s" % (proc.returncode, (proc.stdout or proc.stderr)[:300]))
 
 
-def summarize(req):
+def summarize(req, headers_only=False):
+    if headers_only:
+        headers = {k.lower(): v for k, v in req["headers"].items()}
+        print("ACTIVE HEADERS (captured from the local mock API):")
+        print("  User-Agent: %s" % headers.get("user-agent", "<missing>"))
+        print("  anthropic-beta:")
+        for beta in headers.get("anthropic-beta", "").split(","):
+            if beta.strip():
+                print("      %s" % beta.strip())
+        return
+
     print("=" * 72)
     print("POST %s" % req["path"])
     print("-" * 72)
@@ -151,9 +166,10 @@ def summarize(req):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--keep", action="store_true", help="write the raw body to claude_request_raw.json")
+    ap.add_argument("--headers-only", action="store_true", help="print only the User-Agent and active beta headers")
     args = ap.parse_args()
 
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    srv = QuietThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
 
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as f:
@@ -178,7 +194,7 @@ def main():
         sys.exit("[ERROR] captured nothing — claude never reached 127.0.0.1:%d "
                  "(check that --settings overrides your ANTHROPIC_BASE_URL)." % PORT)
 
-    summarize(posts[0])
+    summarize(posts[0], headers_only=args.headers_only)
     if args.keep:
         out = os.path.join(os.getcwd(), "claude_request_raw.json")
         with open(out, "wb") as f:
